@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#160f2e">
+  <title>ChaosMagic · Phone</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📱</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Inter:wght@500;600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/phone.css">
+</head>
+<body data-screen="join">
+  <!-- Join -->
+  <section class="screen s-join">
+    <div class="logo">Chaos<span>Magic</span></div>
+    <p class="tag">Your phone is now part of the table.</p>
+    <form id="join-form" class="card" autocomplete="off">
+      <label>Your name
+        <input id="name" maxlength="24" placeholder="Same name as on the big screen" required>
+      </label>
+      <label>Room code
+        <input id="room" maxlength="5" placeholder="ABCDE" required>
+      </label>
+      <label class="check"><input type="checkbox" id="voice"> Say the commands out loud</label>
+      <button class="cta" type="submit">Join the table</button>
+      <p class="fine">Dropped out? Join again with the same name, or close to it, and you're back in.</p>
+    </form>
+    <p class="status" id="join-status"></p>
+  </section>
+
+  <!-- Waiting between games -->
+  <section class="screen s-wait">
+    <div class="logo small">Chaos<span>Magic</span></div>
+    <div class="card you">
+      <div class="you-name" id="you-name"></div>
+      <div class="you-sub" id="you-sub"></div>
+    </div>
+    <div class="card alert" id="last-alert">
+      <div class="alert-kicker">Latest at the table</div>
+      <div class="alert-name" id="alert-name">Nothing yet</div>
+      <div class="alert-text" id="alert-text">Keep this page open. When a mini-game starts, your phone buzzes.</div>
+    </div>
+    <p class="status" id="wait-status"></p>
+    <button class="ghost" id="leave">Change name</button>
+  </section>
+
+  <!-- Lobby -->
+  <section class="screen s-lobby">
+    <div class="big-title">Tap It!<br>Cast It!<br>Pass It!</div>
+    <p class="tag">Starting in <b id="lobby-secs">…</b></p>
+    <ul class="legend">
+      <li class="c-tap"><b>TAP IT</b><span>tap</span></li>
+      <li class="c-up"><b>CAST IT</b><span>swipe up</span></li>
+      <li class="c-down"><b>DISCARD IT</b><span>swipe down</span></li>
+      <li class="c-side"><b>PASS IT</b><span>swipe sideways</span></li>
+      <li class="c-hold"><b>HOLD PRIORITY</b><span>press and hold</span></li>
+    </ul>
+    <p class="fine">One wrong move or too slow and your chain ends. It speeds up as you go.</p>
+  </section>
+
+  <!-- Playing -->
+  <section class="screen s-play" id="pad">
+    <div class="hud"><span>Chain <b id="score">0</b></span><span id="clock"></span></div>
+    <div class="cmd" id="cmd">
+      <div class="cmd-icon" id="cmd-icon"></div>
+      <div class="cmd-word" id="cmd-word"></div>
+      <div class="cmd-hint" id="cmd-hint"></div>
+    </div>
+    <div class="cmd-bar"><i id="cmd-bar"></i></div>
+    <div class="count" id="count"></div>
+  </section>
+
+  <!-- Out / results -->
+  <section class="screen s-over">
+    <div class="over-why" id="over-why"></div>
+    <div class="over-score"><span>Your chain</span><b id="over-score">0</b></div>
+    <p class="status" id="over-status">Waiting for everyone else…</p>
+    <ol class="ranking" id="ranking"></ol>
+    <p class="result-text" id="result-text"></p>
+    <button class="ghost" id="back">Back to the table</button>
+  </section>
+
+  <script src="vendor/peerjs/peerjs.min.js"></script>
+  <script src="js/net.js"></script>
+  <script src="js/phone.js"></script>
+</body>
+</html>

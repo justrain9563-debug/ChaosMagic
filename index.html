@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChaosMagic</title>
+  <meta name="description" content="A chaos engine that runs alongside your Magic: The Gathering games: random events, table-wide effects, roles, game modes and real wild cards.">
+  <meta name="theme-color" content="#0c0a0f">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌀</text></svg>">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;900&family=Crimson+Pro:ital,wght@0,500;0,600;1,500&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="vendor/mana/css/mana.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="bg-art" class="bg-art" aria-hidden="true"></div>
+  <div class="bg-veil" aria-hidden="true"></div>
+  <div id="app"></div>
+  <div id="modal-root"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <footer class="site-foot">
+    <p id="art-credit"></p>
+    <p>ChaosMagic is unofficial Fan Content permitted under the Wizards of the Coast Fan Content Policy. Not approved or endorsed by Wizards. Portions of the materials used are property of Wizards of the Coast. ©Wizards of the Coast LLC.
+    Card images and art via <a href="https://scryfall.com" target="_blank" rel="noopener">Scryfall</a>. Mana symbols via the <a href="https://github.com/andrewgioia/mana" target="_blank" rel="noopener">Mana</a> font. Phone links via <a href="https://peerjs.com" target="_blank" rel="noopener">PeerJS</a>; QR codes via qrcode-generator.</p>
+  </footer>
+  <script src="vendor/peerjs/peerjs.min.js"></script>
+  <script src="vendor/qrcode/qrcode.js"></script>
+  <script src="js/net.js"></script>
+  <script src="js/data.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
