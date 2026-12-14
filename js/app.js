@@ -118,11 +118,62 @@
   }
 
   /* ------------------------------------------------------------------ events */
+  /* ---------------------------------------- event preferences: turned-off events and your own events
+     Kept in their own localStorage key, so they survive new games and app updates. */
+  const PREFS = 'chaosmagic.prefs';
+  const prefs = (() => {
+    try { const p = JSON.parse(localStorage.getItem(PREFS)) || {}; return { off: Array.isArray(p.off) ? p.off : [], custom: Array.isArray(p.custom) ? p.custom : [] }; } catch (e) { return { off: [], custom: [] }; }
+  })();
+  function savePrefs() { try { localStorage.setItem(PREFS, JSON.stringify(prefs)); } catch (e) { toast('Couldn\'t save: this browser is blocking storage.'); } }
+  const LASTS = { 0: 'One-time', 1: '1 round', 2: '2 rounds', 3: '3 rounds', all: 'All game' };
+  function customDef(c) {
+    const rounds = c.rounds === 'all' ? 'all' : Number(c.rounds) || 0;
+    return {
+      id: c.id, isCustom: true, when: ['turn'], minLevel: Number(c.level) || 1, icon: c.icon || '✨', name: c.name, text: c.text,
+      flavor: c.flavor || '', art: c.art ? `!${c.art}` : '', minPlayers: c.crowd ? 3 : 0,
+      customStatus: rounds ? Object.assign({ color: 'M', subtype: 'House Rule' }, rounds === 'all' ? {} : { rounds: [rounds, rounds] }) : null,
+    };
+  }
+  // Your events live in the same list as the built-in ones, so they roll, show in the browser and can be fired
+  function syncCustomEvents() {
+    for (let i = EVENTS.length - 1; i >= 0; i--) if (EVENTS[i].isCustom) EVENTS.splice(i, 1);
+    prefs.custom.forEach((c) => { if (c && c.id && c.name && c.text) EVENTS.push(customDef(c)); });
+  }
+  syncCustomEvents();
+  const isOff = (id) => prefs.off.includes(id);
+
+  // Players still in the game (life, poison and commander damage all count). Never empty.
+  function alivePlayers() {
+    const alive = state.players.filter((p) => !lethal(p));
+    return alive.length ? alive : state.players;
+  }
+  const needsCrowd = (min) => !isCoop() && alivePlayers().length < min;
+  const crowdMin = (e) => e.minPlayers || (e.status && STATUSES[e.status] && STATUSES[e.status].minPlayers) || (e.autoStatus && STATUSES[e.autoStatus] && STATUSES[e.autoStatus].minPlayers) || 0;
+
+  // Down to two players: effects that need a crowd (pacts, votes, the Alpha Wolf…) end, and stop rolling
+  function checkHeadsUp() {
+    if (state.phase !== 'game' || isCoop() || state.players.length < 3) return;
+    const headsUp = alivePlayers().length <= 2;
+    if (headsUp && !state.headsUp) {
+      state.headsUp = true;
+      const gone = state.statuses.filter((s) => (s.minPlayers || (STATUSES[s.key] && STATUSES[s.key].minPlayers) || 0) > 2);
+      const names = gone.map((s) => statusDef(s).name);
+      gone.forEach((s) => removeStatus(s.key));
+      pushInfo('⚔️', 'Heads-up!', `Only ${alivePlayers().map((p) => p.name).join(' and ')} are left. `
+        + `${names.length ? `Effects that need a crowd end now: ${names.join(', ')}. ` : ''}From here on, chaos only throws events that work one-on-one.`,
+        { art: '!Duel for Dominance', color: 'R' });
+    } else if (!headsUp && state.headsUp) {
+      state.headsUp = false; // someone was brought back
+    }
+  }
+
   function eventPool(phase) {
     const m = mode();
     const forced = m.startEvents || [];
     return EVENTS.filter((e) =>
       e.when.includes(phase) &&
+      !isOff(e.id) &&
+      !needsCrowd(crowdMin(e)) &&
       e.minLevel <= state.setup.level &&
       (!e.modes || e.modes.includes(m.id)) &&
       (!e.notIn || !e.notIn.includes(m.id)) &&
@@ -150,8 +201,9 @@
 
   function drawEvent(def, phase) {
     const ps = state.players;
-    const p1 = pick(ps);
-    const p2 = pick(ps.filter((p) => p !== p1)) || p1;
+    const live = alivePlayers(); // {player} and {player2} are always someone still in the game
+    const p1 = pick(live);
+    const p2 = pick(live.filter((p) => p !== p1)) || p1;
     const auto = isAuto();
     const ctx = {
       d4: rand(1, 4), d6: rand(1, 6), d20: rand(1, 20), player: p1.name, player2: p2.name,
@@ -166,13 +218,13 @@
     const inst = {
       uid: nextId(), id: def.id, phase,
       name: def.name || st.name, icon: def.icon || st.icon,
-      text, action, ctx, p1: p1.id, p2: p2.id,
+      text, action, ctx, p1: p1.id, p2: p2.id, flavor: def.flavor || '',
     };
     if (def.status) inst.duration = addStatus(def.status);
     if (auto && def.autoStatus) inst.duration = addStatus(def.autoStatus);
     // Art theme for the alert banner
     const look = def.status && CM.EFFECT_LOOK[def.status];
-    inst.art = CM.EVENT_ART[def.id] || (look && look[1]) || pick(GENERIC_ART);
+    inst.art = def.art || CM.EVENT_ART[def.id] || (look && look[1]) || pick(GENERIC_ART);
     inst.color = (look && look[0]) || 'M';
     // Events can create their own one-off effect for the Board State (bounties, loans, heists…)
     if (def.customStatus) {
@@ -180,8 +232,9 @@
       const rounds = cs.rounds ? rand(cs.rounds[0], cs.rounds[1]) + level().bonusRounds : null;
       state.statuses.push(Object.assign(timing(rounds), {
         key: `${def.id}_${nextId()}`,
+        minPlayers: def.minPlayers || 0,
         custom: {
-          name: fill(cs.name || def.name, ctx), icon: def.icon, text: fill(cs.text || def.text, ctx),
+          name: fill(cs.name || def.name, ctx), icon: def.icon, text: fill(cs.text || def.text, ctx), flavor: def.flavor || '',
           onEnd: cs.onEnd ? fill(cs.onEnd, ctx) : '', art: inst.art, color: cs.color || 'M', subtype: cs.subtype || 'Event',
         },
       }));
@@ -234,7 +287,7 @@
         if (old >= 0) state.statuses.splice(old, 1);
         const teamRounds = rand(3, 5) + level().bonusRounds;
         inst.duration = teamRounds;
-        state.statuses.unshift(Object.assign(timing(teamRounds), { key: 'teams', custom: { name: 'Current Teams', icon: '👥', art: 'knight', color: 'G', subtype: 'Pact',
+        state.statuses.unshift(Object.assign(timing(teamRounds), { key: 'teams', minPlayers: 3, custom: { name: 'Current Teams', icon: '👥', art: 'knight', color: 'G', subtype: 'Pact',
           onEnd: 'The teams break up. Everyone for themselves again!',
           text: `${list}\nTeammates can't attack each other, may block for each other, and win together if they're the last ones standing.` } }));
         inst.text = `New teams: ${list}. Teammates can't attack each other, may block for each other, and win together.`;
@@ -352,8 +405,9 @@
   function choiceLabel(id) {
     const e = EVENTS.find((x) => x.id === id);
     const st = e.status ? STATUSES[e.status] : null;
-    const ctx = { player: 'a random player', player2: 'another player', active: 'a random player', d4: 'a d4', d6: 'a d6', d20: 'a d20', accent: 'an accent', keyword: 'a random keyword' };
-    return { name: e.name || st.name, icon: e.icon || st.icon, text: fill(e.autoText || e.text || st.text, ctx).replace(/\s*\(Applied\.\)/g, '') };
+    const ctx = { player: 'a random player', player2: 'another player', active: 'a random player', d4: 'a d4', d6: 'a d6', d20: 'a d20', accent: 'pirate (or another random accent)', keyword: 'a random keyword' };
+    const text = fill(e.autoText || e.text || st.text, ctx).replace(/\s*\(Applied\.\)/g, '');
+    return { name: e.name || st.name, icon: e.icon || st.icon, text: text.charAt(0).toUpperCase() + text.slice(1) };
   }
 
   function randomEvent(phase) {
@@ -1031,6 +1085,7 @@
       <div class="start-row">
         <button class="cta" data-action="start">Unleash the chaos</button>
         <button class="ghost" data-action="rules">How it works</button>
+        <button class="ghost" data-action="events">📚 Browse events${prefs.custom.length ? ` · ${prefs.custom.length} of yours` : ''}</button>
       </div>
     </section>`;
   }
@@ -1068,7 +1123,7 @@
             <i class="ms ms-chaos ec-art-fallback" aria-hidden="true"></i>
           </div>
           <div class="ec-type"><span>ChaosMagic — ${esc(lk.subtype)}</span><i class="ms ms-chaos" aria-hidden="true"></i></div>
-          <div class="ec-text">${symbols(d.text)}</div>
+          <div class="ec-text">${symbols(d.text)}${d.flavor ? `<i class="ec-flavor">“${esc(d.flavor)}”</i>` : ''}</div>
           ${kwChips(d.text)}
           <div class="ec-foot">
             <span class="ec-credit" ${lk.artUrl ? '' : `data-art-credit="${esc(lk.art)}"`}>${credit}</span>
@@ -1201,6 +1256,7 @@
         <button class="ghost small" data-action="dice">🎲 Dice</button>
         ${isAuto() ? `<button class="ghost small" data-action="togglePause">${isPaused() ? '▶ Resume' : '⏸ Pause'}</button>` : ''}
         ${phonesButton()}
+        <button class="ghost small" data-action="events" title="Browse, switch off, fire or make your own events">📚 Events</button>
         <button class="ghost small" data-action="rules">Rules</button>
         <button class="ghost small" data-action="newGame">New game</button>
       </div>
@@ -1523,6 +1579,7 @@
         </div>
         <h2 id="ev-title">${esc(inst.name)}</h2>
         <p class="ev-text">${symbols(inst.text)}</p>
+        ${inst.flavor ? `<p class="ev-flavor">“${esc(inst.flavor)}”</p>` : ''}
         ${durationChip(inst.duration)}
         ${kwBox(`${inst.text} ${inst.refCard ? inst.refCard.text : ''}`)}
         ${inst.cardRef ? `<div class="card-wrap">${inst.refCard && inst.refCard.img
@@ -1624,6 +1681,97 @@
     </div>`;
   }
 
+  /* ------------------------------------------------------- the event browser */
+  function eventTags(e) {
+    const t = [];
+    if (e.isCustom) t.push('<span class="evb-tag mine">Yours</span>');
+    t.push(`<span class="evb-tag">Level ${e.minLevel}+</span>`);
+    if (crowdMin(e) >= 3) t.push('<span class="evb-tag">3+ players</span>');
+    if (!e.when.includes('turn')) t.push('<span class="evb-tag">Game start only</span>');
+    if (e.modes) t.push(`<span class="evb-tag">${esc(e.modes.map((id) => (MODES.find((m) => m.id === id) || { name: id }).name).join(', '))} only</span>`);
+    if (e.requires) t.push(`<span class="evb-tag">Needs ${esc((STATUSES[e.requires] || { name: e.requires }).name)}</span>`);
+    return t.join('');
+  }
+  function customForm(c) {
+    const v = c || { icon: '✨', level: 1, rounds: 0 };
+    return `<div class="evb-form">
+      <h3>${c ? 'Edit your event' : '➕ Make your own event'}</h3>
+      <div class="evb-grid">
+        <label class="evb-icon">Icon<input id="cf-icon" maxlength="4" value="${esc(v.icon || '✨')}"></label>
+        <label class="evb-name">Name<input id="cf-name" maxlength="40" value="${esc(v.name || '')}" placeholder="Bass Boosted"></label>
+      </div>
+      <label>What happens<textarea id="cf-text" rows="3" maxlength="600" placeholder="{player} chooses a creature. It gains trample until end of turn.">${esc(v.text || '')}</textarea></label>
+      <p class="hint">Use {player} and {player2} for random players still in the game, and {d6} or {d20} for a dice roll. Mana like {2} or {R} shows as symbols.</p>
+      <label>Quote <small>(optional, shown in italics)</small><input id="cf-flavor" maxlength="140" value="${esc(v.flavor || '')}" placeholder="If you can still hear your thoughts, it ain't loud enough."></label>
+      <label>Artwork <small>(optional: the name of any real Magic card, and its art is used)</small><input id="cf-art" maxlength="80" value="${esc(v.art || '')}" placeholder="Thunderous Wrath"></label>
+      <div class="evb-grid">
+        <label>Shows up from chaos level<select id="cf-level">${[1, 2, 3, 4, 5].map((n) => `<option value="${n}" ${Number(v.level) === n ? 'selected' : ''}>${n} ${LEVELS[n - 1].name}</option>`).join('')}</select></label>
+        <label>How long it lasts<select id="cf-rounds">${Object.keys(LASTS).map((k) => `<option value="${k}" ${String(v.rounds) === k ? 'selected' : ''}>${LASTS[k]}</option>`).join('')}</select></label>
+      </div>
+      <label class="toggle"><input type="checkbox" id="cf-crowd" ${v.crowd ? 'checked' : ''}><span aria-hidden="true"></span>Needs 3+ players (votes, deals, alliances): skipped when it's down to two</label>
+      <div class="modal-foot">
+        <button class="ghost" data-action="evCancel">Cancel</button>
+        <button class="cta" data-action="evSave" ${c ? `data-id="${esc(c.id)}"` : ''}>${c ? 'Save changes' : 'Add to the chaos'}</button>
+      </div>
+    </div>`;
+  }
+  function renderEventsModal() {
+    const inGame = state.phase === 'game';
+    const editing = ui.evEdit === 'new' ? null : prefs.custom.find((c) => c.id === ui.evEdit);
+    const list = EVENTS.filter((e) => e.when.includes('turn') || e.when.includes('start'))
+      .map((e) => ({ e, c: choiceLabel(e.id) }))
+      .sort((a, b) => (b.e.isCustom ? 1 : 0) - (a.e.isCustom ? 1 : 0) || a.c.name.localeCompare(b.c.name));
+    const offCount = list.filter(({ e }) => isOff(e.id)).length;
+    const rows = list.map(({ e, c }) => `<li class="evb-row ${isOff(e.id) ? 'off' : ''}" data-search="${esc(`${c.name} ${c.text} ${e.flavor || ''}`.toLowerCase())}" data-kind="${e.isCustom ? 'mine' : 'built'}">
+        <span class="evb-ico" aria-hidden="true">${c.icon}</span>
+        <div class="evb-body">
+          <b>${esc(c.name)}</b>
+          <span class="evb-text">${symbols(c.text)}</span>
+          ${e.flavor ? `<i class="evb-flavor">“${esc(e.flavor)}”</i>` : ''}
+          <div class="evb-tags">${eventTags(e)}</div>
+        </div>
+        <div class="evb-actions">
+          <label class="toggle small" title="On: it can show up in games"><input type="checkbox" data-evtoggle="${esc(e.id)}" ${isOff(e.id) ? '' : 'checked'}><span aria-hidden="true"></span></label>
+          ${inGame ? `<button class="ghost small" data-action="evFire" data-id="${esc(e.id)}" title="Make it happen right now">⚡ Fire</button>` : ''}
+          ${e.isCustom ? `<button class="ghost small" data-action="evEdit" data-id="${esc(e.id)}">Edit</button><button class="ghost small" data-action="evDelete" data-id="${esc(e.id)}">Delete</button>` : ''}
+        </div>
+      </li>`).join('');
+    return `<div class="backdrop" data-action="closeModal">
+      <div class="modal wide evb" role="dialog" aria-modal="true" aria-label="Event browser" data-stop>
+        <div class="kicker">Event browser</div>
+        <h2>Every chaos event <small>${list.length} events${offCount ? ` · ${offCount} turned off` : ' · all on'}</small></h2>
+        ${ui.evEdit ? customForm(editing) : `
+        <div class="evb-bar">
+          <input type="search" id="evb-search" placeholder="Search events…" aria-label="Search events" value="${esc(ui.evSearch || '')}">
+          <select id="evb-filter" aria-label="Show">
+            <option value="all" ${ui.evFilter === 'all' ? 'selected' : ''}>All events</option>
+            <option value="mine" ${ui.evFilter === 'mine' ? 'selected' : ''}>Your events (${prefs.custom.length})</option>
+            <option value="off" ${ui.evFilter === 'off' ? 'selected' : ''}>Turned off (${offCount})</option>
+          </select>
+          <button class="primary small" data-action="evNew">➕ Make your own</button>
+        </div>
+        <p class="hint">Everything is on by default. Switch one off and it won't show up in your games. ${inGame ? '⚡ Fire makes it happen right now.' : 'Start a game to fire events by hand.'} Your events and switches are saved in this browser.</p>
+        <ul class="evb-list">${rows}</ul>`}
+        <div class="modal-foot">
+          ${ui.evEdit ? '' : `<button class="ghost small" data-action="evExport" ${prefs.custom.length ? '' : 'disabled'}>⬇ Export your events</button>
+          <label class="ghost small evb-import">⬆ Import<input type="file" id="evb-import" accept=".json,application/json" hidden></label>
+          ${offCount ? '<button class="ghost small" data-action="evAllOn">Turn everything back on</button>' : ''}`}
+          <button class="cta" data-action="closeModal">Done</button>
+        </div>
+      </div>
+    </div>`;
+  }
+  // Search and filter without a re-render, so typing keeps focus and the list keeps its scroll
+  function filterEventRows() {
+    const q = (ui.evSearch || '').trim().toLowerCase();
+    const f = ui.evFilter || 'all';
+    document.querySelectorAll('.evb-row').forEach((li) => {
+      const show = (!q || li.dataset.search.includes(q))
+        && (f === 'all' || (f === 'mine' && li.dataset.kind === 'mine') || (f === 'off' && li.classList.contains('off')));
+      li.hidden = !show;
+    });
+  }
+
   function renderModal() {
     const root = $('#modal-root');
     let html = '';
@@ -1631,9 +1779,11 @@
     else if (ui.modal === 'chaos') html = renderChaosModal();
     else if (ui.modal === 'rules') html = renderRulesModal();
     else if (ui.modal === 'phones') html = renderPhonesModal();
+    else if (ui.modal === 'events') html = renderEventsModal();
     // Re-rendering the same alert (a phone joined, a score came in) shouldn't replay its entrance
     const key = !html ? null : state.phase === 'game' && state.queue.length ? `q${state.queue[0].uid}` : ui.modal;
     root.innerHTML = html;
+    if (html && ui.modal === 'events' && !ui.evEdit) filterEventRows();
     if (key && key === ui.lastModalKey && root.firstElementChild) root.firstElementChild.classList.add('steady');
     ui.lastModalKey = key;
     document.body.classList.toggle('modal-open', !!html);
@@ -1650,6 +1800,7 @@
   }
 
   function render() {
+    checkHeadsUp();
     $('#app').innerHTML = state.phase === 'setup' ? renderSetup() : renderGame();
     document.body.classList.toggle('is-paused', isPaused());
     document.body.classList.toggle('table-mode', isTable());
@@ -2271,7 +2422,7 @@
       lonely.forEach((p) => hurt(p, 2));
       const rounds = 2 + level().bonusRounds;
       pairs.forEach(([a, c]) => {
-        state.statuses.push(Object.assign(timing(rounds), { key: `allies_${nextId()}`, custom: {
+        state.statuses.push(Object.assign(timing(rounds), { key: `allies_${nextId()}`, minPlayers: 3, custom: {
           name: `Allies: ${nm(a)} & ${nm(c)}`, icon: '🤫', art: '!Secret Rendezvous', color: 'U', subtype: 'Pact',
           text: `${nm(a)} and ${nm(c)} picked each other in secret. They can't attack each other. (Each drew a card when they allied.)`,
           onEnd: `The secret alliance between ${nm(a)} and ${nm(c)} is over.` } }));
@@ -2629,6 +2780,59 @@
     },
     nameGame: () => { drawEvent(EVENTS.find((e) => e.id === 'name_showdown'), 'turn'); render(); },
     alphaVote: () => { drawEvent(EVENTS.find((e) => e.id === 'alpha_vote'), 'turn'); render(); },
+    // event browser
+    events: () => { ui.modal = 'events'; ui.evEdit = null; render(); },
+    evNew: () => { ui.evEdit = 'new'; render(); },
+    evEdit: (d) => { ui.evEdit = d.id; render(); },
+    evCancel: () => { ui.evEdit = null; render(); },
+    evSave: (d) => {
+      const val = (id) => (document.getElementById(id) || {}).value || '';
+      const name = val('cf-name').trim();
+      const text = val('cf-text').trim();
+      if (!name || !text) { toast('Give your event a name and say what happens.'); return; }
+      const c = {
+        id: d.id || `custom_${Date.now().toString(36)}${rand(10, 99)}`, name, text,
+        icon: val('cf-icon').trim() || '✨', flavor: val('cf-flavor').trim().replace(/^["“]|["”]$/g, ''),
+        art: val('cf-art').trim(), level: Number(val('cf-level')) || 1,
+        rounds: val('cf-rounds') === 'all' ? 'all' : Number(val('cf-rounds')) || 0,
+        crowd: !!(document.getElementById('cf-crowd') || {}).checked,
+      };
+      const i = prefs.custom.findIndex((x) => x.id === c.id);
+      if (i >= 0) prefs.custom[i] = c; else prefs.custom.push(c);
+      savePrefs();
+      syncCustomEvents();
+      ui.evEdit = null;
+      ui.evFilter = 'mine';
+      toast(`✨ <b>${esc(name)}</b> ${i >= 0 ? 'updated' : 'added to the chaos'}. It's saved.`);
+      render();
+    },
+    evDelete: (d) => {
+      const c = prefs.custom.find((x) => x.id === d.id);
+      if (!c || !confirm(`Delete your event "${c.name}"?`)) return;
+      prefs.custom = prefs.custom.filter((x) => x.id !== d.id);
+      prefs.off = prefs.off.filter((x) => x !== d.id);
+      savePrefs();
+      syncCustomEvents();
+      render();
+    },
+    evFire: (d) => {
+      const def = EVENTS.find((e) => e.id === d.id);
+      if (!def || state.phase !== 'game') return;
+      ui.modal = null;
+      drawEvent(def, 'turn');
+      render();
+    },
+    evAllOn: () => { prefs.off = []; savePrefs(); render(); },
+    evExport: () => {
+      const blob = new Blob([JSON.stringify({ chaosmagic: 'events', events: prefs.custom }, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'chaosmagic-my-events.json';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    },
     roll: (d) => openDice(Number(d.sides), 1, true),
     coin: () => openDice('coin', 1, true),
     dice: () => openDice(),
@@ -2747,6 +2951,7 @@
     if (t.dataset.name !== undefined) state.setup.names[Number(t.dataset.name)] = t.value;
     else if (t.dataset.setup) state.setup[t.dataset.setup] = t.value;
     else if (t.dataset.pick) ui.picks[t.dataset.pick] = t.value;
+    else if (t.id === 'evb-search') { ui.evSearch = t.value; filterEventRows(); return; }
     else return;
     save();
   });
@@ -2760,6 +2965,38 @@
     if (t.dataset.setup === 'phoneBase') render(); // redraw the QR code with the new address
     if (t.dataset.setup === 'baseLife') { state.setup.baseLife = Math.max(1, Math.round(Number(t.value))) || 40; render(); }
     if (t.dataset.vote) ui.votes[t.dataset.vote] = t.value ? Number(t.value) : null;
+    // Event browser: on/off switches, the filter and importing a saved events file
+    if (t.dataset.evtoggle) {
+      const id = t.dataset.evtoggle;
+      prefs.off = prefs.off.filter((x) => x !== id);
+      if (!t.checked) prefs.off.push(id);
+      savePrefs();
+      const row = t.closest('.evb-row');
+      if (row) row.classList.toggle('off', !t.checked);
+    }
+    if (t.id === 'evb-filter') { ui.evFilter = t.value; filterEventRows(); }
+    if (t.id === 'evb-import' && t.files && t.files[0]) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(reader.result);
+          const incoming = (Array.isArray(data) ? data : data.events || []).filter((c) => c && c.name && c.text);
+          incoming.forEach((c) => {
+            const clean = { id: String(c.id || `custom_${Date.now().toString(36)}${rand(100, 999)}`).slice(0, 40), name: String(c.name).slice(0, 40), text: String(c.text).slice(0, 600),
+              icon: String(c.icon || '✨').slice(0, 4), flavor: String(c.flavor || '').slice(0, 140), art: String(c.art || '').slice(0, 80),
+              level: Math.min(5, Math.max(1, Number(c.level) || 1)), rounds: c.rounds === 'all' ? 'all' : Math.min(3, Math.max(0, Number(c.rounds) || 0)), crowd: !!c.crowd };
+            if (!clean.id.startsWith('custom_')) clean.id = `custom_${clean.id}`;
+            const i = prefs.custom.findIndex((x) => x.id === clean.id);
+            if (i >= 0) prefs.custom[i] = clean; else prefs.custom.push(clean);
+          });
+          savePrefs();
+          syncCustomEvents();
+          toast(incoming.length ? `⬆ Imported ${incoming.length} event${incoming.length === 1 ? '' : 's'}.` : 'No events found in that file.');
+          render();
+        } catch (e) { toast('That file isn\'t a ChaosMagic events file.'); }
+      };
+      reader.readAsText(t.files[0]);
+    }
   });
 
   // Remember which players' counter drawers are open across re-renders
