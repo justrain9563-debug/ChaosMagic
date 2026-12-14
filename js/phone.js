@@ -148,6 +148,24 @@
       case 'results':
         showResults(msg);
         break;
+      case 'ballot':
+        if (game && (game.playing || game.counting)) break;
+        showBallot(msg);
+        break;
+      case 'voted':
+        $('ballot-status').textContent = 'Locked in. Waiting for everyone else…';
+        break;
+      case 'ballotDone':
+        if (document.body.dataset.screen === 'ballot') { show('wait'); status('Votes are in. Look at the big screen!'); }
+        break;
+      case 'secret':
+        if (game && (game.playing || game.counting)) break;
+        $('secret-name').textContent = `${msg.icon || '🤫'} ${msg.name}`;
+        $('secret-text').textContent = msg.text || '';
+        document.body.classList.remove('secret-open');
+        show('secret');
+        buzz([200, 80, 200]);
+        break;
       case 'cancel':
         stopGame();
         game = null;
@@ -315,6 +333,26 @@
   });
   pad.addEventListener('pointercancel', () => { clearTimeout(holdTimer); start = null; });
   pad.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  /* ------------------------------------------------------- secret votes */
+  function showBallot(msg) {
+    $('ballot-title').textContent = msg.title || 'Secret vote';
+    $('ballot-prompt').textContent = msg.prompt || '';
+    $('ballot-status').textContent = '';
+    $('ballot-opts').innerHTML = (msg.options || []).map((o) => `<button class="ballot-opt" data-id="${Number(o.id)}">${esc(o.name)}</button>`).join('');
+    show('ballot');
+    buzz([120, 60, 120, 60, 120]);
+    say('Secret vote. Check your phone.');
+  }
+  $('ballot-opts').addEventListener('click', (e) => {
+    const b = e.target.closest('.ballot-opt');
+    if (!b) return;
+    document.querySelectorAll('.ballot-opt').forEach((x) => x.classList.toggle('on', x === b));
+    $('ballot-status').textContent = 'Sending…';
+    sendMsg({ t: 'vote', target: Number(b.dataset.id) });
+  });
+  $('secret-show').addEventListener('click', () => document.body.classList.add('secret-open'));
+  $('secret-hide').addEventListener('click', () => { document.body.classList.remove('secret-open'); show('wait'); });
 
   /* ------------------------------------------------------------------ UI */
   setInterval(() => {

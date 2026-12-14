@@ -13,9 +13,10 @@
   function defaultSetup() {
     return {
       mode: 'chaos', names: ['Player 1', 'Player 2', 'Player 3', 'Player 4'],
-      baseLife: 40, level: 3, roles: true, startEvents: true, wild: true,
+      baseLife: 40, level: 3, startEvents: true, wild: true,
       auto: true, sound: true, speech: true, cmdrLegal: true, voice: '', voiceStyle: 'normal', phones: true, phoneBase: '',
       teamLife: 50, hordeDeck: 100, hordeReveal: 3,
+      view: 'chaos', tableFlip: true, // game screen: 'chaos' (board state) or 'table' (full-screen life counter)
     };
   }
   function fresh(setup) {
@@ -36,7 +37,7 @@
 
   let state = load() || fresh();
   state.setup = Object.assign(defaultSetup(), state.setup); // pick up options added since the game was saved
-  const ui = { openTrack: new Set(), lastModalKey: null, modal: null, chaosFor: null, votes: {}, picks: {}, ngTimer: null, ngDeadline: 0, alertUid: null, alertStart: 0, wildFiring: false };
+  const ui = { openTrack: new Set(), tableOpen: new Set(), delta: {}, deltaTimer: {}, lastModalKey: null, modal: null, chaosFor: null, votes: {}, picks: {}, ngTimer: null, ngDeadline: 0, alertUid: null, alertStart: 0, wildFiring: false };
 
   const nextId = () => state.uid++;
   const level = () => LEVELS[state.setup.level - 1];
@@ -190,6 +191,24 @@
     if (def.cardRef) { inst.cardRef = def.cardRef; loadCardRef(inst.uid, def.cardRef); }
 
     switch (action) {
+      case 'ballot':
+      case 'whisper': {
+        // With two or more phones linked to players, the vote happens in secret on the phones
+        const voters = phonesOn() ? linkedPlayers() : [];
+        if (voters.length >= 2 && !ui.ballot) {
+          startBallot(action, voters);
+          const who = voters.length < ps.length ? ` (Only players with a linked phone take part: ${voters.map((v) => v.player.name).join(', ')}.)` : '';
+          inst.text = action === 'ballot'
+            ? `📱 Check your phones! Vote in secret for one player. The player with the most votes takes 3 damage per vote, and everyone who voted for them takes 1. Results show up here when everyone has voted.${who}`
+            : `📱 Check your phones! Secretly pick one player to ally with. Anyone who picks each other becomes allies for 2 rounds and draws a card. Pick someone who doesn't pick you back and you lose 2 life. Results show up here when everyone has picked.${who}`;
+        }
+        break;
+      }
+      case 'traitor':
+        if (phonesOn() && assignTraitor()) {
+          inst.text = '📱 Check your phone, and don\'t let anyone see it! One player with a linked phone is now the secret Traitor. If the Traitor deals the most damage this round, they reveal themselves and gain 15 life. When the round ends, the table votes on who the Traitor is: caught means they lose 15 life. A wrong guess costs whoever got the most votes 5 life.';
+        }
+        break;
       case 'planeswalk': {
         const curPlane = state.statuses.find((s) => s.key === 'plane');
         const choices = CM.PLANES.filter((p) => !curPlane || p.name !== curPlane.custom.name);
@@ -234,13 +253,14 @@
         const lines = ps.map((p) => `${p.name}: ${ROLES[p.role].icon} ${ROLES[p.role].name}. ${ROLES[p.role].text}`);
         const life = ps.filter((p) => p !== siegeTank && ROLES[p.role].gain)
           .map((p) => `${p.name} ${ROLES[p.role].gain > 0 ? 'gains' : 'loses'} ${Math.abs(ROLES[p.role].gain)}`).join(', ');
-        const rounds = rand(3, 5) + level().bonusRounds;
+        const allGame = mode().roles === 'classes';
+        const rounds = allGame ? null : rand(3, 5) + level().bonusRounds;
         const old = state.statuses.findIndex((s) => s.key === 'classes');
         if (old >= 0) state.statuses.splice(old, 1);
         state.statuses.unshift(Object.assign(timing(rounds), { key: 'classes', custom: { name: 'Classes', icon: '🎭', art: 'knight', color: 'M', subtype: 'Class',
           text: lines.join('\n'), onEnd: 'Class dismissed. Everyone is just a planeswalker again.' } }));
         inst.duration = rounds;
-        inst.text = `Everyone gets a class for a while! ${ps.map((p) => `${p.name}: ${ROLES[p.role].name}`).join(' · ')}.${life ? ` Life: ${life}.` : ''} Each class's powers are on the Board State and the player cards.`;
+        inst.text = `Everyone gets a class${allGame ? ' for the whole game' : ' for a while'}! ${ps.map((p) => `${p.name}: ${ROLES[p.role].name}`).join(' · ')}.${life ? ` Life: ${life}.` : ''} Each class's powers are on the Board State and the player cards.`;
         break;
       }
       case 'god_king': {
@@ -368,7 +388,8 @@
     state = fresh(keep);
     state.arcade = arcade;
     state.phase = 'game';
-    state.players = names.map((name) => ({ id: nextId(), name, life: s.baseLife, role: null, chaos: [], saved: null, alpha: false,
+    const startLife = Math.max(1, Math.round(Number(s.baseLife))) || 40;
+    state.players = names.map((name) => ({ id: nextId(), name, life: startLife, role: null, chaos: [], saved: null, alpha: false,
       counters: { poison: 0, energy: 0, experience: 0, rad: 0 }, cmdr: {} }));
     state.crowns = { monarch: null, initiative: null };
     const m = mode();
@@ -675,7 +696,10 @@
       if (!res.ok) throw new Error(String(res.status));
       return res.json();
     });
-    get(`art:${tag} unique:art game:paper -is:funny`)
+    // "!Card Name" = that exact card's art; anything else is a Scryfall art tag (art:dragon…)
+    // (Secret Lair and crossover printings are skipped so the art stays in Magic's own style)
+    const exact = tag.startsWith('!') ? `!"${tag.slice(1).replace(/"/g, '')}" unique:art game:paper -set:sld -is:universesbeyond -is:funny` : null;
+    get(exact || `art:${tag} unique:art game:paper -is:funny`)
       .catch(() => get('unique:art game:paper -is:funny is:hires (t:land or t:legendary)'))
       .then((c) => {
         const face = c.image_uris ? c : (c.card_faces || [])[0] || {};
@@ -923,7 +947,11 @@
         <input type="text" maxlength="24" value="${esc(n)}" data-name="${i}" aria-label="Player ${i + 1} name">
         <button class="icon-btn" data-action="removePlayer" data-i="${i}" title="Remove player" aria-label="Remove ${esc(n)}" ${s.names.length <= 2 ? 'disabled' : ''}>✕</button>
       </div>`).join('');
-    const lifeOpts = [20, 30, 40].map((v) => `<button class="pill ${s.baseLife === v ? 'on' : ''}" data-action="setLife" data-v="${v}">${v}</button>`).join('');
+    const baseLife = Number(s.baseLife);
+    const presets = [20, 25, 30, 40];
+    const lifeOpts = presets.map((v) => `<button class="pill ${baseLife === v ? 'on' : ''}" data-action="setLife" data-v="${v}">${v}</button>`).join('')
+      + `<label class="pill custom-life ${presets.includes(baseLife) ? '' : 'on'}">Custom
+          <input type="number" min="1" max="9999" inputmode="numeric" value="${esc(s.baseLife)}" data-setup="baseLife" aria-label="Custom starting life"></label>`;
     const run = (on, val, title, desc, icon) => `
       <button class="run-card ${on ? 'on' : ''}" data-action="setAuto" data-v="${val}" aria-pressed="${on}">
         <span class="run-icon">${icon}</span><span class="run-title">${title}</span><span class="run-desc">${desc}</span>
@@ -935,7 +963,7 @@
         <label>Cards the Horde flips each turn<input type="number" min="1" max="10" value="${s.hordeReveal}" data-setup="hordeReveal"></label>
       </div>
       <p class="hint">Build the Horde deck from goblins (or any tribe), burn spells and tokens. It takes a turn after everyone else each round.</p>`
-      : `<div class="pills">${lifeOpts}</div><p class="hint">Roles can override this: the Tank has 100, the Assassin 20 and the Warrior 25.</p>`;
+      : `<div class="pills wrap">${lifeOpts}</div><p class="hint">40 is standard Commander, 20 is a regular game, 25 is Brawl. Roles can override this: the Tank has 100, the Assassin 20 and the Warrior 25.</p>`;
     const toggle = (key, label) => `<label class="toggle"><input type="checkbox" data-opt="${key}" ${s[key] ? 'checked' : ''}><span aria-hidden="true"></span>${label}</label>`;
 
     return `
@@ -1169,6 +1197,8 @@
         ${!isAuto() && state.wild ? `<button id="wild-pill" class="badge wild-pill" data-action="wildPause" title="Next wild card. Click to pause or resume.">🃏 Wild card <span id="wild-left">${wildLabel()}</span></button>` : ''}
       </div>
       <div class="top-actions">
+        <button class="primary small" data-action="view" data-v="table" title="Full-screen life counter for the whole table">❤️ Table view</button>
+        <button class="ghost small" data-action="dice">🎲 Dice</button>
         ${isAuto() ? `<button class="ghost small" data-action="togglePause">${isPaused() ? '▶ Resume' : '⏸ Pause'}</button>` : ''}
         ${phonesButton()}
         <button class="ghost small" data-action="rules">Rules</button>
@@ -1272,7 +1302,123 @@
       </main>`;
   }
 
-  function renderGame() { return isAuto() ? renderAuto() : renderManual(); }
+  const isTable = () => state.phase === 'game' && state.setup.view === 'table';
+  function renderGame() { return isTable() ? renderTable() : isAuto() ? renderAuto() : renderManual(); }
+
+  /* -------------------------------------------- full-screen table view (life counter) */
+  // Seats sit around the screen: the bottom row faces the bottom edge, the top row is turned to face across the table.
+  const SEAT_COLORS = ['var(--mr)', 'var(--mu)', 'var(--mg)', '#b27bff', 'var(--mw)', 'var(--mb)', '#f2a33a', '#3ec6c0'];
+
+  // A running "-7" next to the life total, like a life-counter app; it clears a moment after the last tap
+  function noteDelta(key, n) {
+    if (!n) return;
+    const now = Date.now();
+    const d = ui.delta[key];
+    ui.delta[key] = { n: (d && now - d.at < 2500 ? d.n : 0) + n, at: now };
+    clearTimeout(ui.deltaTimer[key]);
+    ui.deltaTimer[key] = setTimeout(() => {
+      delete ui.delta[key];
+      document.querySelectorAll(`[data-delta="${key}"]`).forEach((el) => el.classList.remove('on'));
+    }, 2500);
+  }
+  function deltaBadge(key) {
+    const d = ui.delta[key];
+    return `<span class="tv-delta ${d ? 'on' : ''} ${d && d.n < 0 ? 'neg' : ''}" data-delta="${key}" aria-hidden="true">${d ? `${d.n > 0 ? '+' : ''}${d.n}` : ''}</span>`;
+  }
+  function tvLife(target, life, name) {
+    return `<div class="tv-life">
+        <button class="tv-tap minus" data-action="life" data-target="${target}" data-d="-1" aria-label="${esc(name)}: lose 1 life"><span>−</span></button>
+        <button class="tv-tap plus" data-action="life" data-target="${target}" data-d="1" aria-label="${esc(name)}: gain 1 life"><span>+</span></button>
+        <div class="tv-num">${deltaBadge(target)}<b class="${life >= 1e6 ? 'huge' : ''} ${life <= 0 ? 'low' : ''}">${fmt(life)}</b></div>
+      </div>
+      <div class="tv-five">
+        ${[-10, -5].map((d) => `<button data-action="life" data-target="${target}" data-d="${d}">${d}</button>`).join('')}
+        ${[5, 10].map((d) => `<button data-action="life" data-target="${target}" data-d="${d}">+${d}</button>`).join('')}
+      </div>`;
+  }
+  function tableSeat(p, i, flipped) {
+    const out = lethal(p);
+    const c = p.counters || {};
+    const cmdr = p.cmdr || {};
+    const others = state.players.filter((o) => o !== p);
+    const maxCmdr = Math.max(0, ...others.map((o) => cmdr[o.id] || 0));
+    const open = ui.tableOpen.has(p.id);
+    const cr = state.crowns || {};
+    const role = p.role ? ROLES[p.role] : null;
+    const active = !isAuto() && current() === p;
+    const drawer = `<div class="tv-drawer">
+        <div class="ctr-grid">
+          ${COUNTERS.map(([k, icon, label, at]) => stepper(`${icon} ${label}${at ? ` <small>(${at} = out)</small>` : ''}`, c[k] || 0,
+            `data-action="ctr" data-id="${p.id}" data-k="${k}"`, at && (c[k] || 0) >= at ? 'lethal' : '')).join('')}
+        </div>
+        <div class="ctr-sub">⚔️ Commander damage taken <small>(21 from one = out; also comes off life)</small></div>
+        <div class="ctr-grid">
+          ${others.map((o) => stepper(`from ${esc(o.name)}`, cmdr[o.id] || 0, `data-action="cmdrDmg" data-id="${p.id}" data-from="${o.id}"`, (cmdr[o.id] || 0) >= 21 ? 'lethal' : '')).join('')}
+        </div>
+        <div class="tv-crowns">${crownButtons(p)}</div>
+      </div>`;
+    return `<section class="tv-seat ${flipped ? 'flipped' : ''} ${out ? 'dead' : ''} ${active ? 'active' : ''}" style="--acc:${SEAT_COLORS[i % SEAT_COLORS.length]}">
+      <div class="tv-inner">
+        <header class="tv-head">
+          <span class="tv-name">${esc(p.name)}</span>
+          ${role ? `<span class="tv-tag">${role.icon} ${esc(role.name)}</span>` : ''}
+          ${cr.monarch === p.id ? '<span class="tv-tag">👑</span>' : ''}
+          ${cr.initiative === p.id ? '<span class="tv-tag">🏰</span>' : ''}
+          ${active ? '<span class="tv-tag turn">Their turn</span>' : ''}
+          ${open ? `<span class="tv-mini">❤️ ${fmt(p.life)}</span>` : ''}
+        </header>
+        ${open ? drawer : tvLife(p.id, p.life, p.name)}
+        ${out && !open ? `<div class="tv-out">☠️ Out: ${esc(out)}</div>` : ''}
+        <footer class="tv-foot">
+          <span class="tv-chip ${(c.poison || 0) >= 7 ? 'warn' : ''}" title="Poison">☠️ ${c.poison || 0}</span>
+          <span class="tv-chip ${maxCmdr >= 15 ? 'warn' : ''}" title="Most commander damage from one opponent">⚔️ ${maxCmdr}</span>
+          ${c.energy ? `<span class="tv-chip">⚡ ${c.energy}</span>` : ''}${c.experience ? `<span class="tv-chip">📘 ${c.experience}</span>` : ''}${c.rad ? `<span class="tv-chip">☢️ ${c.rad}</span>` : ''}
+          <button class="tv-more ${open ? 'on' : ''}" data-action="tvTrack" data-id="${p.id}">${open ? '✓ Done' : 'Poison · Cmdr dmg'}</button>
+        </footer>
+      </div>
+    </section>`;
+  }
+  function teamSeat() {
+    const t = state.team;
+    const h = state.horde;
+    return `<section class="tv-seat team" style="--acc:var(--mg)">
+      <div class="tv-inner">
+        <header class="tv-head"><span class="tv-name">Team life</span><span class="tv-tag">👺 Horde: ${h.deck} cards left</span></header>
+        ${tvLife('team', t.life, 'Team')}
+        ${t.life <= 0 ? '<div class="tv-out">The Horde wins. Rematch?</div>' : ''}
+      </div>
+    </section>`;
+  }
+  function renderTable() {
+    const ps = state.players;
+    const flip = state.setup.tableFlip !== false;
+    let rows;
+    if (isCoop()) {
+      rows = `<div class="tv-row">${teamSeat()}</div>`;
+    } else if (flip) {
+      // Turn order runs around the table: along the bottom left to right, then back along the top right to left
+      const nBottom = Math.ceil(ps.length / 2);
+      const bottom = ps.slice(0, nBottom).map((p, i) => tableSeat(p, i, false));
+      const top = ps.slice(nBottom).map((p, i) => tableSeat(p, nBottom + i, true)).reverse();
+      rows = `<div class="tv-row">${top.join('')}</div>`;
+      rows += `__BAR__<div class="tv-row">${bottom.join('')}</div>`;
+    } else {
+      rows = `<div class="tv-grid n${ps.length}">${ps.map((p, i) => tableSeat(p, i, false)).join('')}</div>`;
+    }
+    const effects = state.statuses.length;
+    const bar = `<nav class="tv-bar">
+      <button class="tv-btn" data-action="view" data-v="chaos" title="Back to the board state">🌀 Board state${effects ? ` <b>${effects}</b>` : ''}</button>
+      ${isAuto() ? `<span class="tv-timer">Next chaos <b data-timer="event">${eventLabel()}</b></span>` : `<button class="tv-btn primary" data-action="nextTurn">Next turn ▸</button>`}
+      ${state.wild ? `<span class="tv-timer gold">🃏 <b data-timer="wild">${wildLabel()}</b></span>` : ''}
+      <button class="tv-btn" data-action="dice">🎲 Dice</button>
+      ${!isCoop() ? `<button class="tv-btn" data-action="tvFlip" title="Turn the top row to face across the table, or show everyone upright">${flip ? '⇅ Upright' : '⇅ Face the table'}</button>` : ''}
+      ${isAuto() ? `<button class="tv-btn" data-action="togglePause">${isPaused() ? '▶ Resume' : '⏸ Pause'}</button>` : ''}
+    </nav>`;
+    const many = ps.length > 4 ? 'many' : '';
+    return `<div class="tv ${many} ${isPaused() ? 'paused' : ''}">
+      ${rows.includes('__BAR__') ? rows.replace('__BAR__', bar) : rows + bar}
+    </div>`;
+  }
 
   function renderWidget(inst) {
     if (inst.action === 'pick_number') {
@@ -1471,7 +1617,7 @@
         </ol>
         <h3>Modes</h3><ul>${modes}</ul>
         <h3>Chaos levels</h3><ul>${levels}</ul>
-        <h3>Classes <small>(handed out by the Choose Your Class event; they wear off)</small></h3><ul>${roles}</ul>
+        <h3>Classes <small>(Class Wars mode: everyone gets one at the start and keeps it all game)</small></h3><ul>${roles}</ul>
         <h3>Effects</h3><ul>${statuses}</ul>
         <div class="modal-foot"><button class="cta" data-action="closeModal">Let's go</button></div>
       </div>
@@ -1506,6 +1652,7 @@
   function render() {
     $('#app').innerHTML = state.phase === 'setup' ? renderSetup() : renderGame();
     document.body.classList.toggle('is-paused', isPaused());
+    document.body.classList.toggle('table-mode', isTable());
     renderModal();
     syncTimer();
     announceHead();
@@ -1577,6 +1724,354 @@
     } catch (e) { /* ignore */ }
   }
   function hush() { try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) { /* ignore */ } }
+  function sayShort(text) {
+    if (!state.setup.speech || !('speechSynthesis' in window)) return;
+    try {
+      speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(text);
+      const style = VOICE_STYLES[state.setup.voiceStyle] || VOICE_STYLES.normal;
+      u.rate = style.rate; u.pitch = style.pitch;
+      const v = voiceList().find((x) => x.voiceURI === state.setup.voice);
+      if (v) u.voice = v;
+      speechSynthesis.speak(u);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------- the dice tray
+     Lives in its own #dice-root, so the main screen can re-render (timers, events) without
+     interrupting a roll. Dice are thrown onto a felt tray, bounce, tumble and land on the result. */
+  const DIE_TYPES = [4, 6, 8, 10, 12, 20];
+  const dice = { open: false, sides: 20, count: 1, rolling: false, last: null, timers: [] };
+
+  // Each die is drawn from its front: an outline plus the facet lines of the face pointing at you
+  const ring = (n, r, rot, cx = 50, cy = 50) => Array.from({ length: n }, (_, k) => {
+    const a = (rot + (360 / n) * k) * Math.PI / 180;
+    return [+(cx + r * Math.cos(a)).toFixed(1), +(cy + r * Math.sin(a)).toFixed(1)];
+  });
+  const DIE_SHAPES = (() => {
+    const d12o = ring(10, 47, -90);
+    const d12i = ring(5, 27, -90, 50, 52);
+    return {
+      4: { outer: [[50, 5], [95, 88], [5, 88]], face: [[50, 5], [95, 88], [5, 88]], lines: [[50, 5, 50, 62], [95, 88, 50, 62], [5, 88, 50, 62]], num: [50, 66], fill: ['#7ff0a8', '#1f8a4c'] },
+      8: { outer: [[50, 3], [95, 52], [50, 97], [5, 52]], face: [[50, 3], [84, 66], [16, 66]], lines: [[84, 66, 95, 52], [16, 66, 5, 52], [84, 66, 50, 97], [16, 66, 50, 97]], num: [50, 50], fill: ['#8fd0ff', '#1e5fa8'] },
+      10: { outer: [[50, 3], [95, 44], [50, 97], [5, 44]], face: [[50, 3], [78, 56], [50, 72], [22, 56]], lines: [[78, 56, 95, 44], [22, 56, 5, 44], [50, 72, 50, 97]], num: [50, 46], fill: ['#d9a8ff', '#6a2fb8'] },
+      12: { outer: d12o, face: d12i, lines: d12i.map((p, k) => [p[0], p[1], d12o[k * 2][0], d12o[k * 2][1]]), num: [50, 54], fill: ['#ff9d8a', '#b0281a'] },
+      // The d100 a d20 can turn into when chaos takes over: a big percentile die, dark red
+      100: { outer: [[50, 3], [95, 44], [50, 97], [5, 44]], face: [[50, 3], [78, 56], [50, 72], [22, 56]], lines: [[78, 56, 95, 44], [22, 56, 5, 44], [50, 72, 50, 97]], num: [50, 46], fill: ['#ff5d8f', '#3a0a2a'] },
+      20: { outer: [[50, 3], [91, 26], [91, 74], [50, 97], [9, 74], [9, 26]], face: [[50, 24], [79, 70], [21, 70]],
+        lines: [[50, 24, 50, 3], [50, 24, 91, 26], [50, 24, 9, 26], [79, 70, 91, 26], [79, 70, 91, 74], [79, 70, 50, 97], [21, 70, 9, 26], [21, 70, 9, 74], [21, 70, 50, 97]],
+        num: [50, 57], fill: ['#ffe9a6', '#b8862a'] },
+    };
+  })();
+  const pts = (a) => a.map((p) => p.join(',')).join(' ');
+  function dieSvg(sides) {
+    const s = DIE_SHAPES[sides];
+    return `<svg viewBox="0 0 100 100" aria-hidden="true">
+      <defs><linearGradient id="dg${sides}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${s.fill[0]}"/><stop offset="1" stop-color="${s.fill[1]}"/></linearGradient></defs>
+      <polygon points="${pts(s.outer)}" fill="url(#dg${sides})" stroke="rgba(0,0,0,.55)" stroke-width="2.5" stroke-linejoin="round"/>
+      <polygon points="${pts(s.face)}" fill="rgba(255,255,255,.18)" stroke="rgba(0,0,0,.35)" stroke-width="1.5" stroke-linejoin="round"/>
+      ${s.lines.map((l) => `<line x1="${l[0]}" y1="${l[1]}" x2="${l[2]}" y2="${l[3]}" stroke="rgba(0,0,0,.35)" stroke-width="1.5"/>`).join('')}
+    </svg>`;
+  }
+  const PIPS = { 1: [5], 2: [3, 7], 3: [3, 5, 7], 4: [1, 3, 7, 9], 5: [1, 3, 5, 7, 9], 6: [1, 3, 4, 6, 7, 9] };
+  // Which way to turn the cube so a face points at you (face 1 front, 2 top, 3 right, 4 left, 5 bottom, 6 back)
+  const CUBE_TURN = { 1: [0, 0], 2: [-90, 0], 3: [0, -90], 4: [0, 90], 5: [90, 0], 6: [0, 180] };
+  const cubeFace = (n) => `<div class="face f${n}">${Array.from({ length: 9 }, (_, k) => `<i class="${PIPS[n].includes(k + 1) ? 'pip' : ''}"></i>`).join('')}</div>`;
+
+  function dieRest(it) {
+    if (it.sides === 6) { const [x, y] = CUBE_TURN[it.value]; return `rotateZ(${it.tilt}deg) rotateX(${x}deg) rotateY(${y}deg)`; }
+    if (it.sides === 'coin') return `rotateZ(${it.tilt}deg) rotateX(${it.value === 'Heads' ? 0 : 180}deg)`;
+    return `rotateZ(${it.tilt}deg) rotateY(0deg)`;
+  }
+  // Chaos breakout: during a game, a d20 can break free and become a d100 that multiplies whatever it was rolled for
+  const BREAKOUT_CHANCE = [0.04, 0.06, 0.08, 0.12, 0.16]; // by chaos level
+  const breakoutChance = () => (state.phase === 'game' ? BREAKOUT_CHANCE[state.setup.level - 1] || 0.08 : 0);
+  const breakoutMult = (v) => (v === 100 ? 10 : v > 75 ? 5 : v > 50 ? 4 : v > 25 ? 3 : 2);
+  const shownDie = (it) => (it.broke ? Object.assign({}, it, { sides: 100, value: it.broke }) : it);
+  function polyHtml(sides, value, rest) {
+    const [nx, ny] = DIE_SHAPES[sides].num;
+    return `<div class="poly" ${rest}>${dieSvg(sides)}<b class="poly-num ${sides === 4 || sides === 100 ? 'small' : ''}" style="left:${nx}%;top:${ny}%">${value}</b></div>`;
+  }
+
+  function dieHtml(raw, i, rolling) {
+    const it = rolling ? raw : shownDie(raw);
+    const rest = rolling ? '' : `style="transform:${dieRest(it)}"`;
+    let body;
+    if (it.sides === 6) body = `<div class="cube" ${rest}>${[1, 2, 3, 4, 5, 6].map(cubeFace).join('')}</div>`;
+    else if (it.sides === 'coin') {
+      body = `<div class="coin3d" ${rest}><div class="coin-face heads"><b>H</b><small>Heads</small></div><div class="coin-face tails"><b>T</b><small>Tails</small></div></div>`;
+    } else {
+      body = polyHtml(it.sides, rolling ? '' : it.value, rest);
+    }
+    const cls = !rolling && it.sides === 20 ? (it.value === 20 ? 'crit' : it.value === 1 ? 'fumble' : '') : !rolling && raw.broke ? 'broke' : '';
+    return `<div class="die-slot ${rolling ? '' : 'landed'} ${cls} ${it.win && !rolling ? 'win' : ''}" data-die="${i}">
+      <div class="die die-${it.sides}"><div class="die-tilt">${body}</div></div>
+      ${it.label ? `<span class="die-label">${esc(it.label)}</span>` : ''}
+      ${!rolling && raw.broke ? '<span class="die-label hot">d100</span>' : ''}
+    </div>`;
+  }
+
+  function diceSummary(last) {
+    const it = last.items;
+    if (last.rollOff) {
+      const top = Math.max(...it.map((x) => x.value));
+      const w = it.filter((x) => x.value === top);
+      if (w.length === 1) return { big: `🏆 ${esc(w[0].label)}`, small: `wins the roll-off with a ${top}`, say: `${w[0].label} wins with a ${top}`, log: `🏆 Roll-off: <b>${esc(w[0].label)}</b> wins with a ${top} (${it.map((x) => `${esc(x.label)} ${x.value}`).join(', ')}).` };
+      const names = w.map((x) => x.label).join(' and ');
+      return { big: 'Tie!', small: `${esc(names)} tied at ${top}. Roll off again.`, say: `Tie between ${names}. Roll again.`, log: `🎲 Roll-off tie at ${top}: ${esc(names)}.` };
+    }
+    if (it[0].sides === 'coin') {
+      if (it.length === 1) return { big: it[0].value, small: 'Coin flip', say: it[0].value, log: `🪙 Coin flip: <b>${it[0].value}</b>` };
+      const h = it.filter((x) => x.value === 'Heads').length;
+      const txt = `${h} heads, ${it.length - h} tails`;
+      return { big: txt, small: `${it.length} coins`, say: txt, log: `🪙 Flipped ${it.length} coins: <b>${txt}</b>` };
+    }
+    const s = it[0].sides;
+    const broke = it.filter((x) => x.broke);
+    if (broke.length) {
+      const top = Math.max(...broke.map((x) => x.broke));
+      const mult = breakoutMult(top);
+      const vals = it.map((x) => (x.broke ? `<span class="hot">${x.broke}</span>` : x.value));
+      const total = it.reduce((a, x) => a + (x.broke || x.value), 0);
+      const what = it.length === 1 ? `The d20 broke free and became a d100: <b>${top}</b>.` : `${broke.length === 1 ? 'A d20 broke free into a d100' : `${broke.length} d20s broke free into d100s`} (${vals.join(' + ')} = <b>${total}</b>).`;
+      return {
+        big: `×${mult}`,
+        small: `${what}`,
+        surge: `🌀 <b>Chaos multiplier ×${mult}.</b> Multiply whatever this roll was for by ${mult}: damage, life, tokens, counters, cards. If there's nothing to multiply, the result is ${it.length === 1 ? top : total}. 🗳️ The table votes on anything unclear.`,
+        say: `Chaos! The d20 broke free. It's a d100. ${top}. Times ${mult}!`,
+        log: `🌀 <b>Chaos breakout!</b> ${what.replace(/<\/?span[^>]*>/g, '')} Multiplier <b>×${mult}</b>.`,
+      };
+    }
+    const vals = it.map((x) => x.value);
+    if (it.length === 1) {
+      const v = vals[0];
+      const small = s === 20 && v === 20 ? 'Natural 20!' : s === 20 && v === 1 ? 'Natural 1. Ouch.' : `on a d${s}`;
+      return { big: String(v), small, say: s === 20 && (v === 20 || v === 1) ? small : String(v), log: `🎲 Rolled a d${s}: <b>${v}</b>` };
+    }
+    const total = vals.reduce((a, b) => a + b, 0);
+    return { big: String(total), small: `${vals.join(' + ')} on ${it.length}d${s}`, say: `${total}`, log: `🎲 Rolled ${it.length}d${s}: ${vals.join(' + ')} = <b>${total}</b>` };
+  }
+
+  function paintDice() {
+    const root = document.getElementById('dice-root');
+    if (!root) return;
+    document.body.classList.toggle('dice-open', dice.open);
+    if (!dice.open) { root.innerHTML = ''; return; }
+    const last = dice.last;
+    const rolling = dice.rolling;
+    const coin = dice.sides === 'coin';
+    const sum = last && !rolling ? diceSummary(last) : null;
+    const canRollOff = !isCoop() && state.phase === 'game' && state.players.length >= 2;
+    const many = last && last.items.length > 4 ? 'many' : '';
+    root.innerHTML = `<div class="backdrop dice-backdrop" data-action="diceClose">
+      <div class="dice-box" role="dialog" aria-modal="true" aria-label="Dice tray" data-stop>
+        <div class="dice-pick" role="group" aria-label="Pick a die">
+          ${DIE_TYPES.map((s) => `<button class="die-type ${dice.sides === s ? 'on' : ''}" data-action="diceType" data-v="${s}" aria-pressed="${dice.sides === s}" ${rolling ? 'disabled' : ''}>
+            ${s === 6 ? '<span class="mini-d6">⚅</span>' : dieSvg(s)}<span>d${s}</span></button>`).join('')}
+          <button class="die-type ${coin ? 'on' : ''}" data-action="diceType" data-v="coin" aria-pressed="${coin}" ${rolling ? 'disabled' : ''}><span class="mini-coin">🪙</span><span>Coin</span></button>
+        </div>
+        <div class="dice-count">
+          <button class="ghost small" data-action="diceCount" data-d="-1" ${dice.count <= 1 || rolling ? 'disabled' : ''} aria-label="One fewer">−</button>
+          <b>${dice.count} ${coin ? (dice.count === 1 ? 'coin' : 'coins') : `× d${dice.sides}`}</b>
+          <button class="ghost small" data-action="diceCount" data-d="1" ${dice.count >= 6 || rolling ? 'disabled' : ''} aria-label="One more">+</button>
+        </div>
+        <div class="dice-felt ${many}" data-action="diceRoll" title="Tap the tray to roll">
+          ${last ? last.items.map((it, i) => dieHtml(it, i, rolling)).join('') : '<p class="felt-hint">Tap here to roll</p>'}
+        </div>
+        <div class="dice-result ${sum ? 'show' : ''}" aria-live="polite">
+          ${sum ? `<div class="dr-big ${sum.surge ? 'surge' : ''}">${sum.big}</div><div class="dr-small">${sum.small}</div>${sum.surge ? `<div class="dr-surge">${sum.surge}</div>` : ''}` : rolling ? '<div class="dr-small">Rolling…</div>' : ''}
+        </div>
+        ${dice.sides === 20 && breakoutChance() ? `<p class="dice-note">🌀 Chaos is in the dice: each d20 has a ${Math.round(breakoutChance() * 100)}% chance to break free into a d100 that multiplies the effect.</p>` : ''}
+        <div class="dice-foot">
+          <button class="cta" data-action="diceRoll" ${rolling ? 'disabled' : ''}>${coin ? '🪙 Flip' : '🎲 Roll'}</button>
+          ${canRollOff ? `<button class="ghost" data-action="diceRollOff" ${rolling ? 'disabled' : ''} title="Everyone rolls a d20, highest wins">🏆 Roll-off (d20 each)</button>` : ''}
+          <button class="ghost" data-action="diceClose">Close</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function clack(vol) {
+    if (!state.setup.sound || !actx) return;
+    try {
+      const len = 0.06;
+      const buf = actx.createBuffer(1, Math.floor(actx.sampleRate * len), actx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let k = 0; k < data.length; k++) data[k] = (Math.random() * 2 - 1) * Math.pow(1 - k / data.length, 4);
+      const src = actx.createBufferSource();
+      src.buffer = buf;
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass'; bp.frequency.value = 1800 + Math.random() * 1600; bp.Q.value = 1.2;
+      const g = actx.createGain();
+      g.gain.value = vol;
+      src.connect(bp).connect(g).connect(actx.destination);
+      src.start();
+    } catch (e) { /* ignore */ }
+  }
+
+  // A low growl as the d20 cracks open
+  function rumble() {
+    if (!state.setup.sound || !actx) return;
+    try {
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(70, actx.currentTime);
+      o.frequency.exponentialRampToValueAtTime(420, actx.currentTime + 0.7);
+      g.gain.setValueAtTime(0.0001, actx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.18, actx.currentTime + 0.1);
+      g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + 0.8);
+      o.connect(g).connect(actx.destination);
+      o.start();
+      o.stop(actx.currentTime + 0.85);
+    } catch (e) { /* ignore */ }
+  }
+
+  function openDice(sides, count, roll) {
+    if (sides != null) dice.sides = sides;
+    if (count != null) dice.count = count;
+    dice.open = true;
+    paintDice();
+    if (roll) rollDice(false);
+  }
+  function closeDice() {
+    dice.timers.forEach(clearTimeout);
+    dice.timers = [];
+    dice.rolling = false;
+    dice.open = false;
+    paintDice();
+  }
+
+  function rollDice(rollOff) {
+    if (dice.rolling) return;
+    unlockAudio();
+    const tilt = () => rand(-14, 14);
+    let items;
+    if (rollOff) items = state.players.map((p) => ({ sides: 20, value: rand(1, 20), label: p.name, tilt: tilt() }));
+    else if (dice.sides === 'coin') items = Array.from({ length: dice.count }, () => ({ sides: 'coin', value: Math.random() < 0.5 ? 'Heads' : 'Tails', tilt: tilt() }));
+    else items = Array.from({ length: dice.count }, () => ({ sides: dice.sides, value: rand(1, dice.sides), tilt: tilt() }));
+    if (!rollOff && dice.sides === 20) {
+      items.forEach((it, k) => {
+        if ((dice.forceBreak && k === 0) || Math.random() < breakoutChance()) it.broke = rand(1, 100);
+      });
+      dice.forceBreak = false;
+    }
+    if (rollOff) {
+      const top = Math.max(...items.map((x) => x.value));
+      items.forEach((x) => { x.win = x.value === top; });
+    }
+    dice.last = { items, rollOff: !!rollOff };
+    dice.rolling = true;
+    paintDice();
+
+    const felt = document.querySelector('#dice-root .dice-felt');
+    const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const dir = Math.random() < 0.5 ? -1 : 1; // thrown in from the left or the right
+    const throwX = dir * ((felt ? felt.clientWidth : 600) * 0.75 + 140);
+    const later = (fn, ms) => dice.timers.push(setTimeout(fn, ms));
+    let lastEnd = 0;
+
+    items.forEach((it, i) => {
+      const slot = felt && felt.querySelector(`[data-die="${i}"]`);
+      if (!slot) return;
+      const die = slot.querySelector('.die');
+      const spin = slot.querySelector('.cube, .coin3d, .poly');
+      const num = slot.querySelector('.poly-num');
+      const delay = i * 110 + rand(0, 60);
+      const dur = reduce ? 500 : 1500 + rand(0, 250);
+      lastEnd = Math.max(lastEnd, delay + dur);
+      const x = throwX + rand(-40, 40);
+      const y = rand(-30, 30);
+      // Travel: fly in, hit the felt, bounce twice and settle
+      die.animate([
+        { transform: `translate(${x}px, ${y - 90}px) scale(1.25)`, offset: 0, easing: 'cubic-bezier(.45,0,.85,.5)' },
+        { transform: `translate(${x * 0.38}px, ${y * 0.4}px) scale(1)`, offset: 0.36, easing: 'cubic-bezier(.2,.6,.4,1)' },
+        { transform: `translate(${x * 0.18}px, ${y * 0.2 - 46}px) scale(1.1)`, offset: 0.54, easing: 'cubic-bezier(.6,0,.9,.6)' },
+        { transform: `translate(${x * 0.06}px, 0px) scale(1)`, offset: 0.7, easing: 'cubic-bezier(.2,.6,.4,1)' },
+        { transform: `translate(${x * 0.02}px, -12px) scale(1.03)`, offset: 0.8, easing: 'cubic-bezier(.6,0,.9,.6)' },
+        { transform: 'translate(0px, 0px) scale(1)', offset: 0.88 },
+        { transform: 'translate(0px, 0px) scale(1)', offset: 1 },
+      ], { duration: dur, delay, fill: 'both' });
+      // Tumble: several full turns, slowing down onto the face that was rolled
+      const z0 = rand(-200, 200);
+      const end = dieRest(it);
+      let start;
+      if (it.sides === 6) start = `rotateZ(${z0}deg) rotateX(${CUBE_TURN[it.value][0] + 360 * (2 + rand(0, 1)) * dir}deg) rotateY(${CUBE_TURN[it.value][1] - 360 * (2 + rand(0, 1)) * dir}deg)`;
+      else if (it.sides === 'coin') start = `rotateZ(${z0}deg) rotateX(${(it.value === 'Heads' ? 0 : 180) + 360 * 5}deg)`;
+      else start = `rotateZ(${z0 + 540 * dir}deg) rotateY(${720 * dir}deg)`;
+      spin.animate([{ transform: start }, { transform: end }], { duration: dur * 0.9, delay, fill: 'both', easing: 'cubic-bezier(.12,.62,.28,1)' });
+      // Numbers flicker while it tumbles, slowing down until it lands
+      if (num) {
+        let t = delay;
+        let step = 45;
+        while (t < delay + dur * 0.82) {
+          later(() => { num.textContent = rand(1, it.sides); }, t);
+          t += step;
+          step *= 1.13;
+        }
+        later(() => { num.textContent = it.value; }, delay + dur * 0.84);
+      }
+      if (!reduce) [0.36, 0.7, 0.88].forEach((o, k) => later(() => clack([0.5, 0.3, 0.15][k]), delay + dur * o));
+      later(() => {
+        slot.classList.add('landed', 'pop');
+        if (it.broke) return;
+        if (it.sides === 20 && !rollOff && it.value === 20) slot.classList.add('crit');
+        if (it.sides === 20 && !rollOff && it.value === 1) slot.classList.add('fumble');
+      }, delay + dur * 0.9);
+
+      // Chaos breakout: the d20 lands, shakes, cracks open and a d100 tumbles out
+      if (it.broke) {
+        const t0 = delay + dur + 250;
+        later(() => {
+          slot.classList.remove('pop');
+          slot.classList.add('breaking');
+          if (felt) felt.classList.add('surge');
+          rumble();
+        }, t0);
+        later(() => {
+          slot.classList.remove('breaking', 'landed');
+          die.className = 'die die-100';
+          const tiltEl = die.querySelector('.die-tilt');
+          tiltEl.innerHTML = polyHtml(100, '', '');
+          const poly = tiltEl.querySelector('.poly');
+          const n100 = tiltEl.querySelector('.poly-num');
+          const d2 = reduce ? 400 : 1500;
+          poly.animate([
+            { transform: `rotateZ(${900 * dir}deg) rotateY(${1080 * dir}deg) scale(.2)`, opacity: 0 },
+            { transform: `rotateZ(${300 * dir}deg) rotateY(${360 * dir}deg) scale(1.5)`, opacity: 1, offset: 0.45 },
+            { transform: `rotateZ(${it.tilt}deg) rotateY(0deg) scale(1)` },
+          ], { duration: d2, fill: 'both', easing: 'cubic-bezier(.15,.65,.3,1)' });
+          let t = 0;
+          let step = 40;
+          while (t < d2 * 0.85) { later(() => { n100.textContent = rand(1, 100); }, t); t += step; step *= 1.1; }
+          later(() => {
+            n100.textContent = it.broke;
+            slot.classList.add('landed', 'pop', 'broke');
+            slot.insertAdjacentHTML('beforeend', '<span class="die-label hot">d100</span>');
+            clack(0.5);
+          }, d2 * 0.88);
+        }, t0 + 750);
+        lastEnd = Math.max(lastEnd, t0 + 750 + (reduce ? 400 : 1500));
+      }
+    });
+
+    later(() => {
+      dice.rolling = false;
+      const sum = diceSummary(dice.last);
+      log(sum.log, 'dice');
+      // Redraw the controls and result, but keep the felt that was just animated so the landing isn't cut short
+      const oldFelt = document.querySelector('#dice-root .dice-felt');
+      paintDice();
+      const newFelt = document.querySelector('#dice-root .dice-felt');
+      if (oldFelt && newFelt) {
+        newFelt.replaceWith(oldFelt);
+        dice.last.items.forEach((it, i) => { if (it.win) { const s = oldFelt.querySelector(`[data-die="${i}"]`); if (s) s.classList.add('win'); } });
+      }
+      if (state.phase === 'game') render();
+      sayShort(sum.say);
+      broadcast({ t: 'alert', icon: rollOff ? '🏆' : dice.sides === 'coin' ? '🪙' : '🎲', name: rollOff ? 'Roll-off' : 'Dice', text: speakable(`${sum.big}. ${sum.small}${sum.surge ? ` ${sum.surge}` : ''}`.replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#39;/g, "'")) });
+    }, lastEnd + 120);
+  }
 
   let wakeLock = null;
   async function keepAwake() {
@@ -1674,6 +2169,7 @@
     const pl = playerById(r.playerId);
     send(conn, { t: 'welcome', name: r.name, player: pl ? pl.name : null, back, room: a.code });
     if (net.lastAlert) send(conn, net.lastAlert);
+    if (ui.ballot && pl && ui.ballot.voters.includes(pl.id) && ui.ballot.votes[pl.id] == null) sendBallot(conn, pl); // rejoined mid-vote
     const head = state.queue[0];
     const g = head && head.action === 'tap_it' && !head.done ? head.arcade : null;
     if (g && g.phase === 'lobby') {
@@ -1695,6 +2191,7 @@
     if (msg.t === 'hello') { phoneHello(conn, msg); return; }
     const link = net.conns.get(conn);
     if (!link) return;
+    if (msg.t === 'vote') { castVote(conn, link, msg); return; }
     const head = state.queue[0];
     if (!head || head.action !== 'tap_it' || head.done || head.arcade.phase !== 'play') return;
     const sc = head.arcade.scores[link.rid];
@@ -1705,6 +2202,96 @@
       if (Object.values(head.arcade.scores).every((s) => s.over)) finishArcade(head);
       else paintArcade();
     }
+  }
+
+  /* ----------------------- secret votes and private messages (Secret Ballot, Whisper Network, Traitor) */
+  // Players at the table whose phone is linked to them right now (one phone per player)
+  function linkedPlayers() {
+    const out = [];
+    const seen = new Set();
+    net.conns.forEach((l, conn) => {
+      const r = rosterById(l.rid);
+      const p = r && playerById(r.playerId);
+      if (p && conn.open && !seen.has(p.id)) { seen.add(p.id); out.push({ conn, player: p }); }
+    });
+    return out;
+  }
+  const BALLOTS = {
+    ballot: { title: '🗳️ Secret Ballot', prompt: 'Vote for one player. Most votes takes 3 damage per vote, and everyone who voted for them takes 1.' },
+    whisper: { title: '🤫 Whisper Network', prompt: 'Pick one player to ally with. If they pick you too, you\'re allies for 2 rounds and each draw a card. If they don\'t, you lose 2 life.' },
+  };
+  function sendBallot(conn, p) {
+    const b = ui.ballot;
+    send(conn, { t: 'ballot', title: BALLOTS[b.kind].title, prompt: BALLOTS[b.kind].prompt, endsIn: b.endsAt - Date.now(),
+      options: state.players.filter((o) => o !== p).map((o) => ({ id: o.id, name: o.name })) });
+  }
+  function startBallot(kind, voters) {
+    ui.ballot = { kind, endsAt: Date.now() + 75000, voters: voters.map((v) => v.player.id), votes: {} };
+    voters.forEach((v) => sendBallot(v.conn, v.player));
+  }
+  function castVote(conn, link, msg) {
+    const b = ui.ballot;
+    const r = rosterById(link.rid);
+    const pid = r && r.playerId;
+    if (!b || !b.voters.includes(pid)) return;
+    const target = Number(msg.target);
+    if (!playerById(target) || target === pid) return;
+    b.votes[pid] = target;
+    send(conn, { t: 'voted' });
+    const n = Object.keys(b.votes).length;
+    if (n >= b.voters.length) resolveBallot();
+    else toast(`${b.kind === 'ballot' ? '🗳️' : '🤫'} ${n} of ${b.voters.length} secret picks are in`);
+  }
+  function hurt(p, n) { p.life -= n; noteDelta(String(p.id), -n); }
+  function resolveBallot() {
+    const b = ui.ballot;
+    if (!b) return;
+    ui.ballot = null;
+    broadcast({ t: 'ballotDone' });
+    const entries = Object.keys(b.votes).map((v) => [Number(v), b.votes[v]]).filter(([v, t]) => playerById(v) && playerById(t));
+    const nm = (id) => playerById(id).name;
+    if (b.kind === 'ballot') {
+      if (!entries.length) { pushInfo('🗳️', 'Secret Ballot: no votes', 'Nobody voted. Democracy is dead. Nothing happens.'); render(); return; }
+      const count = {};
+      entries.forEach(([, t]) => { count[t] = (count[t] || 0) + 1; });
+      const top = Math.max(...Object.values(count));
+      const losers = Object.keys(count).filter((k) => count[k] === top).map(Number);
+      losers.forEach((id) => hurt(playerById(id), 3 * top));
+      const voters = entries.filter(([, t]) => losers.includes(t)).map(([v]) => playerById(v));
+      voters.forEach((p) => hurt(p, 1));
+      const tally = Object.keys(count).sort((a, c) => count[c] - count[a]).map((k) => `${nm(Number(k))} ${count[k]}`).join(', ');
+      pushInfo('🗳️', 'Secret Ballot results',
+        `${losers.map(nm).join(' and ')} got ${top} vote${top > 1 ? 's' : ''} and take${losers.length > 1 ? '' : 's'} ${3 * top} damage. `
+        + `${voters.length ? `They were voted for by ${voters.map((p) => p.name).join(', ')}, who each take 1 damage. ` : ''}Tally: ${tally}. Life totals are already updated.`);
+    } else {
+      const done = new Set();
+      const pairs = [];
+      entries.forEach(([v, t]) => { if (!done.has(v) && !done.has(t) && b.votes[t] === v) { pairs.push([v, t]); done.add(v); done.add(t); } });
+      const lonely = entries.filter(([v]) => !done.has(v)).map(([v]) => playerById(v));
+      lonely.forEach((p) => hurt(p, 2));
+      const rounds = 2 + level().bonusRounds;
+      pairs.forEach(([a, c]) => {
+        state.statuses.push(Object.assign(timing(rounds), { key: `allies_${nextId()}`, custom: {
+          name: `Allies: ${nm(a)} & ${nm(c)}`, icon: '🤫', art: '!Secret Rendezvous', color: 'U', subtype: 'Pact',
+          text: `${nm(a)} and ${nm(c)} picked each other in secret. They can't attack each other. (Each drew a card when they allied.)`,
+          onEnd: `The secret alliance between ${nm(a)} and ${nm(c)} is over.` } }));
+      });
+      pushInfo('🤫', 'Whisper Network results',
+        `${pairs.length ? `${pairs.map(([a, c]) => `${nm(a)} & ${nm(c)}`).join(', ')} picked each other: allies for ${rounds} rounds, and each draws a card. ` : 'Nobody picked each other. Trust no one. '}`
+        + `${lonely.length ? `Nobody picked ${lonely.map((p) => p.name).join(' or ')} back: they lose 2 life. ` : ''}Life totals are already updated.`);
+    }
+    render();
+  }
+  function ballotTick() { if (ui.ballot && Date.now() >= ui.ballot.endsAt) resolveBallot(); }
+  // The Traitor is told in secret on their phone; everyone else with a phone is told they're loyal
+  function assignTraitor() {
+    const linked = linkedPlayers();
+    if (linked.length < 2) return false;
+    const t = pick(linked);
+    linked.forEach(({ conn, player }) => send(conn, player === t.player
+      ? { t: 'secret', icon: '🕵️', name: 'You are the TRAITOR', text: 'Tell no one. Deal the most damage to players this round, then reveal yourself to gain 15 life. If the table catches you when the round ends, you lose 15 life.' }
+      : { t: 'secret', icon: '🛡️', name: 'You are loyal', text: 'You are not the Traitor. Watch who deals the most damage this round. When it ends, the table votes on who the Traitor was.' }));
+    return true;
   }
 
   function joinRound(g, r) {
@@ -1964,6 +2551,7 @@
     const wl = document.getElementById('wild-left');
     if (wl) wl.textContent = wildLabel();
     arcadeTick(); // phone games run even while paused
+    ballotTick();
     if (isPaused()) return;
     if (state.wild && state.wild.pausedLeft == null && Date.now() >= state.wild.at) fireWild();
     if (isAuto() && state.autoplay) autoTick();
@@ -2018,6 +2606,14 @@
       const target = d.target === 'team' ? state.team : playerById(Number(d.target));
       if (!target) return;
       target.life += Number(d.d);
+      noteDelta(d.target, Number(d.d));
+      render();
+    },
+    view: (d) => { state.setup.view = d.v === 'table' ? 'table' : 'chaos'; window.scrollTo(0, 0); render(); },
+    tvFlip: () => { state.setup.tableFlip = state.setup.tableFlip === false; render(); },
+    tvTrack: (d) => {
+      const id = Number(d.id);
+      if (ui.tableOpen.has(id)) ui.tableOpen.delete(id); else ui.tableOpen.add(id);
       render();
     },
     hordeDeck: (d) => { state.horde.deck = Math.max(0, state.horde.deck + Number(d.d)); render(); },
@@ -2033,18 +2629,14 @@
     },
     nameGame: () => { drawEvent(EVENTS.find((e) => e.id === 'name_showdown'), 'turn'); render(); },
     alphaVote: () => { drawEvent(EVENTS.find((e) => e.id === 'alpha_vote'), 'turn'); render(); },
-    roll: (d) => {
-      const r = rand(1, Number(d.sides));
-      toast(`🎲 d${d.sides}: <b>${r}</b>`);
-      log(`🎲 Rolled a d${d.sides}: <b>${r}</b>`, 'dice');
-      render();
-    },
-    coin: () => {
-      const r = Math.random() < 0.5 ? 'Heads' : 'Tails';
-      toast(`🪙 <b>${r}</b>`);
-      log(`🪙 Coin flip: <b>${r}</b>`, 'dice');
-      render();
-    },
+    roll: (d) => openDice(Number(d.sides), 1, true),
+    coin: () => openDice('coin', 1, true),
+    dice: () => openDice(),
+    diceType: (d) => { if (dice.rolling) return; dice.sides = d.v === 'coin' ? 'coin' : Number(d.v); dice.last = null; paintDice(); },
+    diceCount: (d) => { if (dice.rolling) return; dice.count = Math.max(1, Math.min(6, dice.count + Number(d.d))); dice.last = null; paintDice(); },
+    diceRoll: () => rollDice(false),
+    diceRollOff: () => rollDice(true),
+    diceClose: () => { if (!dice.rolling) closeDice(); },
     statusInfo: (d) => {
       const st = state.statuses.find((x) => x.key === d.key);
       if (!st) return;
@@ -2100,6 +2692,7 @@
       const before = p.cmdr[d.from] || 0;
       p.cmdr[d.from] = Math.max(0, before + Number(d.d));
       p.life -= p.cmdr[d.from] - before; // commander damage is still damage
+      noteDelta(String(p.id), before - p.cmdr[d.from]);
       render();
     },
     crown: (d) => {
@@ -2165,6 +2758,7 @@
       if (t.dataset.opt === 'speech') render(); else save(); // show/hide the voice picker
     }
     if (t.dataset.setup === 'phoneBase') render(); // redraw the QR code with the new address
+    if (t.dataset.setup === 'baseLife') { state.setup.baseLife = Math.max(1, Math.round(Number(t.value))) || 40; render(); }
     if (t.dataset.vote) ui.votes[t.dataset.vote] = t.value ? Number(t.value) : null;
   });
 
@@ -2176,6 +2770,7 @@
   }, true);
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && dice.open) { if (!dice.rolling) closeDice(); return; }
     if (e.key === 'Escape' && ui.modal) { ui.modal = null; render(); }
   });
 
@@ -2187,5 +2782,6 @@
   window.ChaosMagic = {
     fire: (id) => { const def = EVENTS.find((e) => e.id === id); if (def && state.phase === 'game') { drawEvent(def, 'turn'); render(); } return !!def; },
     state: () => state,
+    breakout: () => { dice.forceBreak = true; }, // the next d20 roll breaks free into a d100
   };
 })();

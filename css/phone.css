@@ -89,3 +89,16 @@ button { font: 800 18px Inter, sans-serif; border-radius: 12px; padding: 14px 18
 .result-text { font-weight: 500; max-width: 440px; margin: 0; }
 label, input, .card > * { min-width: 0; }
 .screen { width: 100%; overflow-x: hidden; }
+
+/* Secret votes and private messages */
+body[data-screen="ballot"] .s-ballot, body[data-screen="secret"] .s-secret { display: flex; }
+.ballot-title { font: 900 32px/1.1 Cinzel, serif; color: var(--gold); margin-top: 16px; }
+.ballot-opts { width: 100%; max-width: 440px; display: grid; gap: 10px; }
+.ballot-opt { background: var(--card); color: var(--ink); border: 2px solid rgba(246, 220, 140, .4); font-size: 20px; padding: 18px; }
+.ballot-opt.on { background: linear-gradient(180deg, #ffe9a6, var(--gold) 50%, #c8902c); color: #2a1b06; border-color: var(--gold); }
+.secret-kicker { font: 900 22px Cinzel, serif; color: var(--gold); margin-top: 30px; }
+.secret-card { text-align: center; filter: blur(14px); transition: filter .2s; user-select: none; }
+body.secret-open .secret-card { filter: none; }
+body.secret-open #secret-show { display: none; }
+.secret-name { font: 900 26px Cinzel, serif; }
+.secret-text { font-weight: 500; }

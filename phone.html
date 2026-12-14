@@ -46,6 +46,26 @@
     <button class="ghost" id="leave">Change name</button>
   </section>
 
+  <!-- Secret vote (Secret Ballot, Whisper Network) -->
+  <section class="screen s-ballot">
+    <div class="ballot-title" id="ballot-title"></div>
+    <p class="tag" id="ballot-prompt"></p>
+    <div class="ballot-opts" id="ballot-opts"></div>
+    <p class="status" id="ballot-status"></p>
+    <p class="fine">Nobody else can see your pick. Keep your screen to yourself.</p>
+  </section>
+
+  <!-- For your eyes only (the Traitor) -->
+  <section class="screen s-secret">
+    <div class="secret-kicker">🤫 For your eyes only</div>
+    <div class="card secret-card" id="secret-card">
+      <div class="secret-name" id="secret-name"></div>
+      <div class="secret-text" id="secret-text"></div>
+    </div>
+    <button class="cta" id="secret-show">Show me</button>
+    <button class="ghost" id="secret-hide">Got it, hide it</button>
+  </section>
+
   <!-- Lobby -->
   <section class="screen s-lobby">
     <div class="big-title">Tap It!<br>Cast It!<br>Pass It!</div>

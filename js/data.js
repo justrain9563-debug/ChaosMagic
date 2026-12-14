@@ -31,7 +31,7 @@ window.CM = (function () {
 
   /* ----------------------------------------------------------------- MODES
      Adding a mode = adding an entry here (plus any mode-only events below, tagged with `modes`).
-     roles: true (random, max one Tank) | 'siege' (exactly one Tank) | false (no roles)
+     roles: 'classes' (everyone gets a class at the start, all game, max one Tank) | 'siege' (exactly one Tank) | unset (no roles)
      statuses: statuses that apply all game. startEvents: event ids that always fire at game start.
      ms / hue: the mode's Mana-font symbol and accent color.
      coop: players share one life pool and fight a Horde deck that takes a turn every round. */
@@ -40,6 +40,8 @@ window.CM = (function () {
       tagline: 'Everyone for themselves. Random events, random effects, random everything.' },
     { id: 'siege', name: 'Tank Siege', icon: '🏰', ms: 'ms-artifact', hue: 'w', roles: 'siege',
       tagline: 'One random player becomes the Tank with 100 life. Everyone else teams up against them.' },
+    { id: 'classes', name: 'Class Wars', icon: '🎭', ms: 'ms-planeswalker', hue: 'b', roles: 'classes', startEvents: ['class_assign'],
+      tagline: 'Everyone starts with a class (Tank, Assassin, Cleric or Warrior) and keeps its powers all game. Chaos still happens around you.' },
     { id: 'horde', name: 'Goblin Horde (Co-op)', icon: '👺', ms: 'ms-r', hue: 'r', coop: true,
       tagline: 'Everyone vs. a deck full of goblins. One shared life pool. The Horde flips cards every round.' },
   ];
@@ -163,9 +165,9 @@ window.CM = (function () {
      modes: only in these modes. notIn: never in these modes.
      Placeholders: {player} {player2} (random players), {active}, {d4} {d6} {d20}. */
   const EVENTS = [
-    // ---- Classes (used to be on by default; now they show up as an event and wear off)
-    { id: 'class_assign', when: ['start', 'turn'], minLevel: 1, weight: 2, notIn: ['horde'], icon: '🎭', name: 'Choose Your Class', action: 'classes',
-      text: 'Everyone gets a class for a while.' },
+    // ---- Classes: only in the Class Wars mode, where this fires once at the start and lasts all game
+    { id: 'class_assign', when: ['start'], minLevel: 1, modes: ['classes'], icon: '🎭', name: 'Choose Your Class', action: 'classes',
+      text: 'Everyone gets a class.' },
 
     // ---- Used to be modes: now they're events and Board State cards
     { id: 'cmdr_swap_start', when: ['start', 'turn'], minLevel: 2, notIn: ['horde'], icon: '🔁', name: 'Commander Shuffle',
@@ -345,6 +347,95 @@ window.CM = (function () {
       customStatus: { name: '{accent} Accents', rounds: [1, 1], text: 'Everyone must talk like a {accent}. Every slip-up costs 1 life.' },
       text: 'Everyone must talk like a {accent} until the end of the next round. Every slip-up costs 1 life.' },
 
+    // ---- Table politics: talk it out, vote, make deals. Every one cuts both ways.
+    { id: 'threat_assessment', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🚨', name: 'Threat Assessment',
+      text: 'Starting with {player}, everyone gets 30 seconds to explain why they are NOT the threat. Then, on three, everyone points at the biggest threat. Most fingers loses 5 life but draws 2 cards. Ties: everyone tied does it.' },
+    { id: 'scapegoat', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🐐', name: 'Scapegoat',
+      customStatus: { name: 'The Scapegoat', color: 'B', subtype: 'Curse',
+        text: 'The next chaos event that hurts players (life loss, damage, sacrifice, discard) hits only the Scapegoat, as if they were every player. Then the Scapegoat chooses who the chaos event after that one hits. Clear this card once both have happened.' },
+      text: 'On three, everyone points at one player. Most fingers becomes the Scapegoat (ties: roll off). The next chaos event that hurts players hits ONLY the Scapegoat, as if they were every player. In return, the Scapegoat chooses who the chaos event after that one hits.' },
+    { id: 'public_enemy', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🎯', name: 'Public Enemy',
+      customStatus: { name: 'Public Enemy', rounds: [1, 1], color: 'R', subtype: 'Title',
+        text: 'The player the table voted as winning can\'t be attacked and can\'t attack. They play with their hand revealed.', onEnd: 'The Public Enemy is just a regular enemy again.' },
+      text: 'The table votes on who\'s winning right now. Until the end of the next round, that player can\'t be attacked, but they can\'t attack either, and they play with their hand revealed.' },
+    { id: 'underdog_election', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🗳️', name: 'Underdog Election',
+      text: 'The table votes for who\'s losing. That player gains 10 life and draws a card. If the underdog goes on to win the game, everyone who voted for them gets to say "I made that happen" for the rest of the night.' },
+    { id: 'binding_contract', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '📜', name: 'Binding Contract',
+      customStatus: { name: 'Contract: {player} & {player2}', rounds: [3, 4], color: 'W', subtype: 'Pact',
+        text: '{player} and {player2} made a deal in front of the table. Whoever breaks it loses 10 life and discards their hand. 🗳️ The table decides if it was broken.', onEnd: 'The contract between {player} and {player2} has expired.' },
+      text: '{player} and {player2} have 60 seconds to make any deal out loud: no attacking each other, splitting a kill, trading a card, anything. The table witnesses it. Whoever breaks the contract loses 10 life and discards their hand. No deal in 60 seconds? Both lose 3 life.' },
+    { id: 'nap', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🤝', name: 'Non-Aggression Pact',
+      customStatus: { name: 'Non-Aggression Pact', rounds: [2, 3], color: 'W', subtype: 'Pact',
+        text: 'Pact members can\'t attack each other or target each other\'s permanents. Whenever a member loses life, every other member loses 1 life too.', onEnd: 'The pact dissolves. Fair game again.' },
+      text: 'Anyone who wants to join the Non-Aggression Pact raises their hand now. Members can\'t attack each other or target each other\'s stuff. But they share the pain: whenever a member loses life, every other member loses 1 life too.' },
+    { id: 'protection_racket', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🕴️', name: 'Protection Racket',
+      customStatus: { name: 'Protection Racket', rounds: [2, 3], color: 'B', subtype: 'Pact',
+        text: 'Any player may sell protection to another. The buyer pays 5 life and the protector gains it. A protector can\'t attack their client and must block for them whenever they can.', onEnd: 'The racket shuts down. Everyone is on their own.' },
+      text: 'Any player may sell protection to another player. If the buyer agrees, they pay 5 life and the protector gains 5. From then on the protector can\'t attack their client, and must block for them whenever they can.' },
+    { id: 'loan_shark', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🦈', name: 'The Loan Shark',
+      customStatus: { name: 'The Loan Shark', color: 'B', subtype: 'Debt',
+        text: 'Borrowers drew 2 cards. At the start of each round, every borrower who hasn\'t paid loses 3 life and their lender gains 3. Pay off a loan any time by discarding 2 cards. Clear this card when every loan is paid.' },
+      text: 'The Loan Shark is open for business. Any player may take a loan: draw 2 cards now. The table votes on who the lender is. At the start of every round, each unpaid borrower loses 3 life and the lender gains 3. Pay it off any time by discarding 2 cards.' },
+    { id: 'promise_ring', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🤞', name: 'Promise Ring',
+      customStatus: { name: 'Promise Ring', color: 'W', subtype: 'Oath',
+        text: 'Everyone made a promise to the table. Break it and your commander costs {2} more for the rest of the game. 🗳️ The table decides if a promise was broken.' },
+      text: 'Going around the table, every player makes one promise out loud ("I won\'t attack {player} next turn"). Anyone who breaks their promise has their commander cost {2} more for the rest of the game. The table decides if a promise was broken.' },
+    { id: 'secret_ballot', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🗳️', name: 'Secret Ballot', action: 'ballot',
+      text: 'Secret vote! Everyone closes their eyes except {player}, who counts. On three, everyone points at one player. The player with the most votes takes 3 damage for each vote, and everyone who voted for them takes 1 damage. Ties: everyone tied takes it.' },
+    { id: 'traitor', when: ['turn'], minLevel: 3, notIn: ['horde'], icon: '🕵️', name: 'Traitor Among Us', action: 'traitor',
+      customStatus: { name: 'A Traitor Walks Among Us', rounds: [1, 1], color: 'B', subtype: 'Secret',
+        text: 'One player is secretly the Traitor. If the Traitor deals the most damage to players this round, they reveal themselves and gain 15 life. When this ends, the table votes on who the Traitor is: if they\'re caught, they lose 15 life. If the table is wrong, whoever got the most votes loses 5 life.',
+        onEnd: 'Time to vote: who was the Traitor? Caught: they lose 15 life. Wrong guess: whoever got the most votes loses 5.' },
+      text: 'Everyone closes their eyes and puts a fist on the table. {player} keeps their eyes open and taps one person on the shoulder: that\'s the Traitor. ({player} can\'t be the Traitor and doesn\'t vote later.) If the Traitor deals the most damage this round, they gain 15 life. If the table catches them at the end of the round, they lose 15.' },
+    { id: 'whisper_network', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🤫', name: 'Whisper Network', action: 'whisper',
+      text: 'Everyone secretly writes down (or types in their phone\'s notes) the name of one other player, then everyone reveals at once. Any two players who picked each other become allies for 2 rounds: they can\'t attack each other and each draws a card. Picked someone who didn\'t pick you back? Lose 2 life.' },
+    { id: 'character_witness', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '⚖️', name: 'Character Witness',
+      text: '{player2} accuses {player} of being the threat! {player} picks a Character Witness, who gets 30 seconds to defend them. Then the table votes. Believe the witness: {player} gains 3 life and {player2} loses 5 for the false accusation. Don\'t believe them: the witness loses 5 life for lying.' },
+    { id: 'spy_game', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🔎', name: 'Spy Game',
+      text: 'Everyone looks at one random card from the hand of the player on their left. You may tell the table what you saw. But if you do, the player you spied on gets to choose you as the target of their next attack or spell.' },
+    { id: 'puppet_master', when: ['turn'], minLevel: 3, notIn: ['horde'], icon: '🎭', name: 'Puppet Master',
+      customStatus: { name: 'The Puppet Master', rounds: [1, 1], color: 'U', subtype: 'Title',
+        text: 'The Puppet Master decides which player each player attacks. Players still choose which of their creatures attack. The Puppet Master can\'t attack at all.', onEnd: 'The strings are cut. Everyone picks their own fights again.' },
+      text: 'The table votes for a Puppet Master. Until the end of the next round, the Puppet Master decides who everyone attacks (players still pick which creatures attack). But the Puppet Master can\'t attack at all.' },
+    { id: 'throne_room', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '👑', name: 'Throne Room',
+      customStatus: { name: 'Throne Room', rounds: [2, 3], color: 'W', subtype: 'Title',
+        text: 'The player with the highest life total is the King (check again at the start of each round). The King draws an extra card on each of their turns. Creatures attacking the King get +1/+0.', onEnd: 'The throne is empty. Long live nobody.' },
+      text: 'The player with the most life is crowned King. The King draws an extra card on each of their turns. But every creature attacking the King gets +1/+0. Heavy is the head.' },
+    { id: 'royal_decree', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '📯', name: 'Royal Decree',
+      text: '{player} makes up one new house rule, out loud. The table votes on it. If it passes, it lasts until the end of the next round. If it fails, {player} loses 5 life for wasting everyone\'s time.' },
+    { id: 'abdication', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '🫅', name: 'Abdication',
+      text: 'Any player may give away the Monarch, the Initiative, a Chaos Card, or a role or buff they have to another player. Each giver gains 5 life. Until the end of the round, creatures attacking a player who received something get +1/+0.' },
+    { id: 'tribunal', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🧑‍⚖️', name: 'Tribunal',
+      text: '{player} puts one permanent on trial for being too strong. The table argues for 60 seconds, then votes. Guilty: it\'s exiled, and its controller draws 2 cards. Not guilty: {player} loses 3 life for wasting the court\'s time.' },
+    { id: 'martyr', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🕯️', name: "Martyr's Choice",
+      text: 'Will anyone sacrifice themselves for the table? One player may volunteer to lose 10 life. If someone does, each of their opponents sacrifices a creature. If nobody volunteers within 15 seconds, every player loses 3 life.' },
+    { id: 'sanctions', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🚫', name: 'Sanctions',
+      customStatus: { name: 'Sanctions', rounds: [1, 1], color: 'U', subtype: 'Curse',
+        text: 'The sanctioned player can\'t cast spells with mana value 5 or more. Nobody else can target them or their permanents.', onEnd: 'Sanctions are lifted.' },
+      text: 'The table votes one player under Sanctions. Until the end of the next round, they can\'t cast spells with mana value 5 or more, but nobody else can target them or their permanents either.' },
+    { id: 'common_enemy', when: ['turn'], minLevel: 3, notIn: ['horde'], icon: '☠️', name: 'Common Enemy',
+      customStatus: { name: 'The Common Enemy', rounds: [1, 1], color: 'R', subtype: 'Curse',
+        text: 'Damage dealt to the Common Enemy is doubled. Whenever a creature attacks them, they gain 1 life.', onEnd: 'The Common Enemy is just another player again.' },
+      text: 'The whole table must agree on a Common Enemy within 60 seconds (everyone except them must agree). If you do, damage dealt to them is doubled until the end of the next round, but they gain 1 life whenever a creature attacks them. Can\'t agree? Everyone loses 2 life.' },
+    { id: 'mutiny', when: ['turn'], minLevel: 3, notIn: ['horde'], icon: '🏴‍☠️', name: 'Mutiny',
+      text: 'Check: does the player with the most life have more than the two lowest-life players combined? If so, those two are Mutineers: for 2 rounds they can\'t attack each other and win together if they take down the leader. If the leader survives the 2 rounds, each Mutineer loses 5 life. If not, the leader just loses 3 life for looking suspicious.' },
+    { id: 'peace_summit', when: ['turn'], minLevel: 2, notIn: ['horde'], icon: '🕊️', name: 'Peace Summit',
+      customStatus: { name: 'Peace Summit', color: 'W', subtype: 'Treaty',
+        text: 'Nobody can attack until every player agrees to one deal proposed out loud. At the start of each turn with no deal, every player loses 2 life. Clear this card when the deal is made.' },
+      text: 'Peace Summit! Nobody can attack until every player agrees to a single deal proposed out loud. Anyone can propose. At the start of each turn without a deal, every player loses 2 life.' },
+    { id: 'blame_game', when: ['turn'], minLevel: 1, notIn: ['horde'], icon: '👉', name: 'The Blame Game',
+      text: 'On three, everyone points at the player who made the worst play of the game so far. Most fingers loses 5 life, but the next spell they cast costs {0}.' },
+
+    // ---- Board shakers
+    { id: 'nuclear_fallout', when: ['turn'], minLevel: 4, icon: '☢️', name: 'Nuclear Fallout',
+      text: 'All creatures get -5/-5 until end of turn.' },
+    { id: 'the_purge', when: ['turn'], minLevel: 3, icon: '🔪', name: 'The Purge',
+      text: 'Each player sacrifices three permanents of their choice.' },
+    { id: 'gay_frogs', when: ['turn'], minLevel: 1, icon: '🐸', name: 'Turning the Frogs Gay',
+      customStatus: { name: 'Something in the Water', rounds: [1, 1], color: 'G', subtype: 'Effect',
+        text: 'Every creature is a Frog in addition to its other types. 🏳️‍🌈', onEnd: 'The water is safe to drink again. Probably.' },
+      text: 'Something got into the water. Until the end of the next round, every creature is a Frog in addition to its other types. 🏳️‍🌈 Then everyone gives the most colorful card in their hand (the one with the most colors) to the player whose board has the most colors. Ties: the table votes.' },
+
     // ---- Even more chaos
     { id: 'musical_chairs', when: ['turn'], minLevel: 5, notIn: ['horde'], icon: '🪑', name: 'Musical Chairs',
       text: 'Everyone stands up and moves one seat to the left. You now ARE that player: their board, hand, library, graveyard, life total and commander. Good luck.' },
@@ -461,6 +552,14 @@ window.CM = (function () {
   };
   // Art themes for event alerts, by event id (anything missing falls back to a status look or a generic theme)
   const EVENT_ART = {
+    // A leading "!" means "the art of this exact card" (fetched from Scryfall and credited to its artist)
+    threat_assessment: "!Council's Judgment", scapegoat: '!Goatnapper', public_enemy: '!Wanted Scoundrels', underdog_election: "!Brago's Representative",
+    binding_contract: '!Demonic Pact', nap: '!Pact of Negation', protection_racket: '!Propaganda', loan_shark: '!Debt to the Deathless',
+    promise_ring: '!Vow of Duty', secret_ballot: '!Expropriate', traitor: '!Act of Treason', whisper_network: '!Secret Rendezvous',
+    character_witness: '!Benevolent Bodyguard', spy_game: '!Spy Network', puppet_master: '!Puppeteer Clique', throne_room: '!Queen Marchesa',
+    royal_decree: '!Decree of Justice', abdication: '!Crown of Doom', tribunal: '!Supreme Verdict', martyr: "!Martyr's Bond",
+    sanctions: '!Embargo', common_enemy: '!Kardur, Doomscourge', mutiny: '!Mutiny', peace_summit: '!Peace Talks', blame_game: '!Torment of Hailfire',
+    nuclear_fallout: '!Toxic Deluge', the_purge: '!Pox', gay_frogs: '!Turn to Frog',
     land_tapped: 'mountain', start_tithe: 'treasure', cascade7: 'portal', pick_number: 'dice', name_showdown: 'library',
     devil_fruit: 'fruit', god_king: 'god', tap_it: 'lightning', wedding_ring: 'wedding', search_history: 'vampire', phone_friend: 'messenger', surprise_counter: 'counterspell', table_vote: 'crowd', alpha_vote: 'wolf', mana_surge: 'lightning', generosity: 'angel', everyone_draws: 'library', gift_one: 'gift',
     tax_day: 'coin', mill_storm: 'storm', grave_party: 'graveyard', grave_raid: 'zombie', reshuffle: 'portal', gift_all: 'gift',
