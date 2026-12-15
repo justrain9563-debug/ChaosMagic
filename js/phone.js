@@ -26,7 +26,7 @@
   $('room').value = me.room;
   $('voice').checked = me.voice;
 
-  function show(screen) { document.body.dataset.screen = screen; }
+  function show(screen) { document.body.dataset.screen = screen; if (screen !== 'wait') $('zoom').hidden = true; } // a mini-game or vote beats a zoomed card
 
   /* ---------------------------------------------------------- sound, buzz */
   let actx = null;
@@ -133,6 +133,9 @@
         $('alert-name').textContent = `${msg.icon || '⚡'} ${msg.name}`;
         $('alert-text').textContent = msg.text || '';
         if (document.body.dataset.screen === 'wait') { buzz(60); $('last-alert').classList.remove('flash'); void $('last-alert').offsetWidth; $('last-alert').classList.add('flash'); }
+        break;
+      case 'hand':
+        showHand(msg);
         break;
       case 'lobby':
         if (game && game.playing) break;
@@ -353,6 +356,94 @@
   });
   $('secret-show').addEventListener('click', () => document.body.classList.add('secret-open'));
   $('secret-hide').addEventListener('click', () => { document.body.classList.remove('secret-open'); show('wait'); });
+
+  /* --------------------------------- the wild cards in front of you, and what they do */
+  const CUES = { turn: ['⏰', 'Every turn'], trigger: ['👀', 'Watch for this'], use: ['👆', 'You can use this'], always: ['♾️', 'Always on'], enter: ['✨', 'Only when it arrived'] };
+  const symbols = (text) => esc(text).replace(/\{([^}]+)\}/g, (m, k) => {
+    const s = k.toLowerCase().replace(/\//g, '');
+    return `<i class="ms ms-cost ms-${s === 't' ? 'tap' : s === 'q' ? 'untap' : s}"></i>`;
+  }).replace(/\n/g, '<br>');
+  let hand = { cards: [], effects: [] };
+  let askGone = 0;        // the card whose "Gone" button was pressed once
+  let goneTimer = null;
+  let turnNote = false;   // "my turn" was pressed (Autopilot doesn't know whose turn it is)
+
+  function showHand(msg) {
+    if (msg.turn && !hand.turn && (msg.cards || []).some((c) => c.cues.some((q) => q.k === 'turn' || q.loyal))) buzz([80, 60, 80]);
+    hand = msg;
+    paintHand();
+  }
+  function paintHand() {
+    const cards = hand.cards || [];
+    const effects = hand.effects || [];
+    const due = hand.turn || (hand.auto && turnNote)
+      ? cards.flatMap((c) => c.cues.filter((q, i, all) => (q.k === 'turn' && !q.opp) || (q.loyal && all.findIndex((x) => x.loyal) === i))
+        .map((q) => `<li><b>${esc(c.name)}</b> ${q.loyal ? 'You may use one loyalty ability.' : symbols(q.text)}</li>`)) : [];
+    $('hand').innerHTML = `
+      ${due.length ? `<div class="card due"><div class="alert-kicker">⏰ Your turn: don't forget</div><ul>${due.join('')}</ul></div>` : ''}
+      ${cards.length ? `<h2>In front of you</h2>${hand.auto ? '<button class="ghost slim" data-act="myturn">▶ My turn: untap and remind me</button>' : ''}` : ''}
+      ${cards.map((c, i) => `<article data-hold="cards:${i}" class="card held ${c.tapped ? 'tapped' : ''}">
+        <div class="held-top">
+          ${c.img ? `<img src="${esc(c.img)}" alt="${esc(c.name)}: show it big" data-act="zoom">` : ''}
+          <div><div class="held-name">${esc(c.name)}</div><div class="held-type">${c.grant ? esc(c.grant) : `${esc(c.type)}${c.pt ? ` · ${esc(c.pt)}` : ''}`}${c.temp ? ' · ⌛ temporary' : ''}</div></div>
+        </div>
+        <ul class="cues">${Object.keys(CUES).map((k) => c.cues.filter((q) => q.k === k).map((q) => `<li class="cue-${k}"><b>${CUES[k][0]} ${CUES[k][1]}</b>${symbols(q.text)}</li>`).join('')).join('')}</ul>
+        <div class="held-btns" data-uid="${Number(c.uid)}">
+          ${c.grant ? '' : `<button class="slim ${c.tapped ? 'on' : ''}" data-act="tap">${c.tapped ? '💤 Untap' : 'Tap'}</button>
+          <button class="slim" data-act="n" data-d="-1" aria-label="One counter less">−</button><em>${Number(c.n) || 0}</em><button class="slim" data-act="n" data-d="1" aria-label="One counter more">+</button>`}
+          <button class="slim ${askGone === c.uid ? 'danger' : ''}" data-act="gone">${askGone === c.uid ? 'Sure?' : c.grant ? '🪦 Creature gone' : '🪦 Gone'}</button>
+        </div>
+      </article>`).join('')}
+      ${effects.length ? `<h2>In effect on everyone</h2>${effects.map((e, i) => `<details data-hold="effects:${i}" class="card eff"><summary>${esc(e.icon)} ${esc(e.name)}</summary><p>${symbols(e.text)}</p></details>`).join('')}` : ''}`;
+  }
+  $('hand').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === 'zoom') { zoom(hand.cards[Number(b.closest('[data-hold]').dataset.hold.split(':')[1])]); return; }
+    if (!isOpen()) { status('Not connected to the table yet. Try again in a moment.'); return; }
+    if (act === 'myturn') { turnNote = true; sendMsg({ t: 'myturn' }); paintHand(); $('hand').scrollIntoView({ behavior: 'smooth' }); return; }
+    const uid = Number(b.parentElement.dataset.uid);
+    if (act === 'gone' && askGone !== uid) { // two taps, so a stray thumb can't lose a card
+      askGone = uid;
+      clearTimeout(goneTimer);
+      goneTimer = setTimeout(() => { askGone = 0; paintHand(); }, 3000);
+      paintHand();
+      return;
+    }
+    if (act === 'gone') { clearTimeout(goneTimer); askGone = 0; }
+    buzz(15);
+    sendMsg({ t: 'perm', uid, act, d: Number(b.dataset.d) || 0 });
+  });
+  // Tap the picture, or press and hold a card or effect anywhere, to see it full screen
+  function zoom(c) {
+    if (!c) return;
+    $('zoom-img').hidden = !c.img;
+    if (c.img) $('zoom-img').src = c.img;
+    $('zoom-text').innerHTML = c.img && c.cues ? '' : `<div class="held-name">${esc(c.name)}</div><p>${symbols(c.text || '')}</p>`;
+    $('zoom').hidden = false;
+  }
+  let holdTimer2 = null;
+  let holdAt = null;
+  let swallow = false; // the click that ends a hold shouldn't also press a button or close the card
+  document.addEventListener('pointerdown', (e) => {
+    swallow = false;
+    clearTimeout(holdTimer2);
+    const el = e.target.closest('[data-hold]');
+    if (!el || e.target.closest('button')) return;
+    const [kind, i] = el.dataset.hold.split(':');
+    const c = (hand[kind] || [])[Number(i)];
+    holdAt = { x: e.clientX, y: e.clientY };
+    holdTimer2 = setTimeout(() => { zoom(c); swallow = true; buzz(20); }, 450);
+  });
+  document.addEventListener('pointermove', (e) => { if (holdAt && Math.hypot(e.clientX - holdAt.x, e.clientY - holdAt.y) > 12) clearTimeout(holdTimer2); });
+  document.addEventListener('pointerup', () => { clearTimeout(holdTimer2); setTimeout(() => { swallow = false; }, 60); });
+  document.addEventListener('pointercancel', () => clearTimeout(holdTimer2));
+  document.addEventListener('contextmenu', (e) => { if (e.target.closest('[data-hold]')) e.preventDefault(); });
+  document.addEventListener('click', (e) => {
+    if (swallow) { swallow = false; e.preventDefault(); e.stopPropagation(); return; }
+    if (e.target.closest('#zoom')) $('zoom').hidden = true;
+  }, true);
 
   /* ------------------------------------------------------------------ UI */
   setInterval(() => {

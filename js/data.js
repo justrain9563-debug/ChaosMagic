@@ -42,6 +42,8 @@ window.CM = (function () {
       tagline: 'One random player becomes the Tank with 100 life. Everyone else teams up against them.' },
     { id: 'classes', name: 'Class Wars', icon: '🎭', ms: 'ms-planeswalker', hue: 'b', roles: 'classes', startEvents: ['class_assign'],
       tagline: 'Everyone starts with a class (Tank, Assassin, Cleric or Warrior) and keeps its powers all game. Chaos still happens around you.' },
+    { id: 'regular', name: 'Regular Magic', icon: '🃏', ms: 'ms-c', hue: 'u', plain: true,
+      tagline: 'Just a normal game. No events, no chaos. Life, poison, commander damage, turns, dice and the full-screen table view.' },
     { id: 'horde', name: 'Goblin Horde (Co-op)', icon: '👺', ms: 'ms-r', hue: 'r', coop: true,
       tagline: 'Everyone vs. a deck full of goblins. One shared life pool. The Horde flips cards every round.' },
   ];
@@ -265,9 +267,9 @@ window.CM = (function () {
     { id: 'last_dance', when: ['turn'], minLevel: 3, icon: '🕺', name: 'Last Dance',
       text: 'Every creature card in every graveyard gains "You may cast this from a graveyard." until the end of this round. When a creature cast this way would leave the battlefield, exile it instead.' },
 
-    { id: 'start_engines', when: ['start'], minLevel: 1, icon: '🏁', name: 'Start Your Engines!', cardRef: 'Muraganda Raceway',
+    { id: 'start_engines', when: ['start'], minLevel: 1, icon: '🏁', name: 'Start Your Engines!', cardRef: 'Muraganda Raceway', tokens: true,
       text: 'Everyone starts the game with a token copy of Muraganda Raceway on the battlefield. Start your engines! (If you have no speed, it starts at 1. It increases once on each of your turns when an opponent loses life. Max speed is 4.)' },
-    { id: 'black_lotus', when: ['start', 'turn'], minLevel: 2, icon: '🪷', name: 'Black Lotus Special', cardRef: 'Black Lotus',
+    { id: 'black_lotus', when: ['start', 'turn'], minLevel: 2, icon: '🪷', name: 'Black Lotus Special', cardRef: 'Black Lotus', tokens: true,
       text: 'Everyone gets a token copy of Black Lotus. Keep it next to your hand. You may cast it any time you could cast an instant. ({T}, Sacrifice it: Add three mana of any one color.)' },
     { id: 'surprise_counter', when: ['turn'], minLevel: 1, icon: '🚫', name: 'Counterspell!',
       text: 'If a spell was JUST cast and is still on the stack right now, it\'s countered. If nothing is on the stack, the counterspell fizzles and nothing happens. Too slow? The table votes on whether it got caught.' },

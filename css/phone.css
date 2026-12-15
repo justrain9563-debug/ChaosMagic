@@ -102,3 +102,39 @@ body.secret-open .secret-card { filter: none; }
 body.secret-open #secret-show { display: none; }
 .secret-name { font: 900 26px Cinzel, serif; }
 .secret-text { font-weight: 500; }
+
+/* Wild cards in front of you */
+.hand { width: 100%; max-width: 440px; display: grid; gap: 12px; }
+.hand:empty { display: none; }
+.hand h2 { font: 900 20px Cinzel, serif; color: var(--gold); margin: 8px 0 0; }
+.hand ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.due { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold); }
+.due li { font-weight: 500; }
+.due li b { color: var(--gold); }
+.held { gap: 12px; }
+.held.tapped { opacity: .65; }
+.held-top { display: flex; gap: 12px; align-items: center; }
+.held-top img { width: 92px; border-radius: 5px; flex: none; }
+.held-name { font: 900 20px/1.2 Cinzel, serif; }
+.held-type { font-size: 14px; color: var(--muted); font-weight: 500; }
+.cues li { border-left: 3px solid var(--muted); padding-left: 10px; font-weight: 500; font-size: 16px; }
+.cues li b { display: block; font-size: 12px; color: var(--gold); }
+.cues .cue-turn { border-color: var(--gold); }
+.cues .cue-trigger { border-color: var(--u); }
+.cues .cue-use { border-color: var(--g); }
+.cues .cue-enter { opacity: .6; }
+.held-btns { display: flex; align-items: center; gap: 8px; }
+.held-btns em { font: 900 20px Cinzel, serif; min-width: 24px; text-align: center; }
+.held-btns button:first-child, .held-btns button:last-child { flex: 1; }
+.slim { font-size: 16px; padding: 11px 12px; background: rgba(0, 0, 0, .3); color: var(--ink); border: 1px solid rgba(246, 220, 140, .4); }
+.slim.on { background: var(--gold); color: #2a1b06; }
+.slim.danger { background: var(--r); }
+.eff { display: block; padding: 14px 18px; }
+.eff p { margin: 8px 0 0; font-weight: 500; }
+.zoom { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 14px; background: rgba(0, 0, 0, .9); }
+.zoom[hidden] { display: none; }
+.zoom img { max-width: 100%; max-height: 80dvh; border-radius: 4.75% / 3.5%; }
+.zoom img[hidden] { display: none; }
+.zoom-in { min-height: 0; overflow: auto; text-align: center; max-width: 440px; }
+.zoom .cta { flex: none; }
+[data-hold] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }

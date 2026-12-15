@@ -14,6 +14,7 @@
     return {
       mode: 'chaos', names: ['Player 1', 'Player 2', 'Player 3', 'Player 4'],
       baseLife: 40, level: 3, startEvents: true, wild: true,
+      wildStay: 'stay', nudge: true, // wild permanents: 'stay', 'timed' (they leave after a few rounds) or 'spells' (none at all)
       auto: true, sound: true, speech: true, cmdrLegal: true, voice: '', voiceStyle: 'normal', phones: true, phoneBase: '',
       teamLife: 50, hordeDeck: 100, hordeReveal: 3,
       view: 'chaos', tableFlip: true, // game screen: 'chaos' (board state) or 'table' (full-screen life counter)
@@ -37,6 +38,9 @@
 
   let state = load() || fresh();
   state.setup = Object.assign(defaultSetup(), state.setup); // pick up options added since the game was saved
+  // Wild cards saved before copies were tracked per player: assume everyone still has theirs
+  state.board = (state.board || []).map((b) => (b.have ? b : Object.assign({ art: '', pt: '', cues: CMCues.cuesFor(b) }, b,
+    { have: Object.fromEntries(state.players.map((p) => [p.id, { tapped: false, n: 0 }])) })));
   const ui = { openTrack: new Set(), tableOpen: new Set(), delta: {}, deltaTimer: {}, lastModalKey: null, modal: null, chaosFor: null, votes: {}, picks: {}, ngTimer: null, ngDeadline: 0, alertUid: null, alertStart: 0, wildFiring: false };
 
   const nextId = () => state.uid++;
@@ -50,7 +54,9 @@
   // Built-in statuses live in STATUSES; wild-card emblems carry their own definition
   const statusDef = (s) => s.custom || STATUSES[s.key];
   // Autopilot: everything runs on real-time timers instead of "Next turn" clicks
-  const isAuto = () => !!state.setup.auto;
+  // Regular Magic: a plain life counter and turn tracker, with no chaos at all
+  const isPlain = () => !!mode().plain;
+  const isAuto = () => !!state.setup.auto && !isPlain();
   const isPaused = () => !!(state.autoplay && state.autoplay.pausedAt);
   const clock = () => (isPaused() ? state.autoplay.pausedAt : Date.now());
   function timing(rounds) {
@@ -93,6 +99,7 @@
     const i = state.statuses.findIndex((s) => s.key === key);
     if (i < 0) return;
     const [gone] = state.statuses.splice(i, 1);
+    state.board = (state.board || []).filter((b) => b.statusKey !== key); // temporary copies leave with their timer
     const def = statusDef(gone);
     if (key === 'ten_billion') {
       lifeHolders().forEach((h) => { if (h.saved != null) { h.life = h.saved; h.saved = null; } });
@@ -113,7 +120,11 @@
     state.statuses.slice().forEach((s) => {
       if (s.left === null) return;
       s.left -= 1;
-      if (s.left <= 0) removeStatus(s.key);
+      if (s.left > 0) return;
+      if (s.bomb) { explodeBomb(s); return; }
+      endHit(s);
+      removeStatus(s.key);
+      if ((s.key.startsWith('wild_') || s.wx) && s.custom) pushInfo('⌛', `${s.custom.name} has ended`, s.custom.onEnd || 'Back to normal… for now.');
     });
   }
 
@@ -122,7 +133,12 @@
      Kept in their own localStorage key, so they survive new games and app updates. */
   const PREFS = 'chaosmagic.prefs';
   const prefs = (() => {
-    try { const p = JSON.parse(localStorage.getItem(PREFS)) || {}; return { off: Array.isArray(p.off) ? p.off : [], custom: Array.isArray(p.custom) ? p.custom : [] }; } catch (e) { return { off: [], custom: [] }; }
+    let p = {};
+    try { p = JSON.parse(localStorage.getItem(PREFS)) || {}; } catch (e) { p = {}; }
+    return {
+      off: Array.isArray(p.off) ? p.off : [], custom: Array.isArray(p.custom) ? p.custom : [],
+      theme: typeof p.theme === 'string' ? p.theme : 'chaos', fx: p.fx !== false, bgArt: p.bgArt !== false,
+    };
   })();
   function savePrefs() { try { localStorage.setItem(PREFS, JSON.stringify(prefs)); } catch (e) { toast('Couldn\'t save: this browser is blocking storage.'); } }
   const LASTS = { 0: 'One-time', 1: '1 round', 2: '2 rounds', 3: '3 rounds', all: 'All game' };
@@ -141,6 +157,292 @@
   }
   syncCustomEvents();
   const isOff = (id) => prefs.off.includes(id);
+
+  /* ---------------------------------------- themes: one for each color of Magic
+     Each theme sets the colors (css/style.css, body[data-theme]), the backdrop art and the moving effects. */
+  const THEMES = [
+    { id: 'chaos', name: 'Chaos', land: 'All five colors', ms: 'ms-planeswalker', fx: 'chaos', meta: '#160f2e',
+      tag: 'Every color at once. Sparks of all five kinds of mana.', sw: ['#4f9fe6', '#ec5b3c', '#43b26f', '#b27bff'],
+      art: '(t:land or t:planeswalker or t:dragon or t:legendary)' },
+    { id: 'white', name: 'White', land: 'Plains', ms: 'ms-w', fx: 'motes', meta: '#1a1710',
+      tag: 'Order and light. Ivory and gold, with motes of light drifting up.', sw: ['#fff1c1', '#e8c872', '#f8efcf', '#a8c8ff'],
+      art: '((c=w (t:angel or t:legendary or t:planeswalker)) or (t:basic t:plains))' },
+    { id: 'blue', name: 'Blue', land: 'Island', ms: 'ms-u', fx: 'bubbles', meta: '#08142a',
+      tag: 'Knowledge and the deep sea. Bubbles rise from below.', sw: ['#a8dcff', '#5fb8ff', '#1d4275', '#40e0d0'],
+      art: '((c=u (t:legendary or t:planeswalker or t:sphinx or t:leviathan or t:serpent)) or (t:basic t:island))' },
+    { id: 'black', name: 'Black', land: 'Swamp', ms: 'ms-b', fx: 'ash', meta: '#0c0a0e',
+      tag: 'Death and ambition. Ash falls through the dark.', sw: ['#dcc2f2', '#b58ad8', '#2f2536', '#7dd68a'],
+      art: '((c=b (t:legendary or t:planeswalker or t:demon or t:horror)) or (t:basic t:swamp))' },
+    { id: 'red', name: 'Red', land: 'Mountain', ms: 'ms-r', fx: 'embers', meta: '#1a0a08',
+      tag: 'Fire and fury. Embers fly up off the table.', sw: ['#ffc58a', '#ff8a3d', '#5c2618', '#ff4a2a'],
+      art: '((c=r (t:legendary or t:planeswalker or t:dragon)) or (t:basic t:mountain))' },
+    { id: 'green', name: 'Green', land: 'Forest', ms: 'ms-g', fx: 'leaves', meta: '#0a160d',
+      tag: 'Growth and wild things. Leaves drift down around you.', sw: ['#cdf0a6', '#8fd46a', '#224d2e', '#d9b24a'],
+      art: '((c=g (t:legendary or t:planeswalker or t:hydra or t:elemental)) or (t:basic t:forest))' },
+    { id: 'artifact', name: 'Artifact', land: 'Colorless', ms: 'ms-artifact', fx: 'sparks', meta: '#111316',
+      tag: 'Steel and machines. Sparks fly off the forge.', sw: ['#e8eef4', '#b9c4cf', '#363c46', '#ff9a3d'],
+      art: '(c=c t:artifact (t:legendary or t:construct or t:golem or t:vehicle))' },
+  ];
+  const theme = () => THEMES.find((t) => t.id === prefs.theme) || THEMES[0];
+  function applyTheme() {
+    const t = theme();
+    document.body.dataset.theme = t.id;
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t.meta);
+    fxStart();
+  }
+
+  /* ---------------------------------------- moving effects: a light particle layer behind the page */
+  const fx = { canvas: null, ctx: null, parts: [], kind: null, raf: 0, w: 0, h: 0, last: 0, burstAt: 0 };
+  const reduceMotion = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const FX_COLORS = {
+    chaos: ['#f8efcf', '#4f9fe6', '#b27bff', '#ec5b3c', '#43b26f'], motes: ['#fff6d6', '#f6dc8c', '#ffffff'],
+    bubbles: ['#9fdcff', '#5fb8ff', '#d8f3ff'], ash: ['#8a7a99', '#5f5370', '#b8a6c8', '#6f9a78'],
+    embers: ['#ffb347', '#ff6a2b', '#ffd27a'], leaves: ['#6fcf7f', '#3f9e55', '#a8d860', '#d9b24a'], sparks: ['#ffffff', '#ffe0a8', '#ffb347'],
+  };
+  const FX_COUNT = { chaos: 46, motes: 42, bubbles: 26, ash: 48, embers: 56, leaves: 20, sparks: 0 };
+  function fxSpawn(kind, anywhere) {
+    const W = fx.w, H = fx.h;
+    const p = { c: pick(FX_COLORS[kind]), life: 0, x: Math.random() * W, y: Math.random() * H, r: 2, vx: 0, vy: 0, rot: Math.random() * 6.28, vr: 0, sway: Math.random() * 6.28, max: 10 };
+    if (kind === 'embers') { if (!anywhere) p.y = H + 10; p.r = 1 + Math.random() * 2.2; p.vy = -(35 + Math.random() * 70); p.vx = (Math.random() - 0.5) * 24; p.max = 3 + Math.random() * 5; }
+    else if (kind === 'bubbles') { if (!anywhere) p.y = H + 20; p.r = 3 + Math.random() * 10; p.vy = -(14 + Math.random() * 30); p.max = 60; }
+    else if (kind === 'leaves') { if (!anywhere) p.y = -20; p.r = 5 + Math.random() * 6; p.vy = 16 + Math.random() * 26; p.vx = 8 + Math.random() * 18; p.vr = (Math.random() - 0.5) * 2; p.max = 90; }
+    else if (kind === 'ash') { if (!anywhere) p.y = -10; p.r = 1.2 + Math.random() * 3.2; p.vy = 7 + Math.random() * 16; p.vx = (Math.random() - 0.5) * 10; p.max = 90; }
+    else { p.r = 1 + Math.random() * 2.4; p.vy = -(4 + Math.random() * 12); p.vx = (Math.random() - 0.5) * 8; p.max = 6 + Math.random() * 8; }
+    if (anywhere) p.life = Math.random() * p.max * 0.8;
+    return p;
+  }
+  // Artifact theme: a shower of sparks from a random spot every few seconds
+  function fxBurst() {
+    const x = fx.w * (0.1 + Math.random() * 0.8), y = fx.h * (0.15 + Math.random() * 0.6);
+    for (let i = 0; i < 18; i++) {
+      const a = -Math.PI / 2 + (Math.random() - 0.5) * 2.6, sp = 90 + Math.random() * 220;
+      fx.parts.push({ c: pick(FX_COLORS.sparks), life: 0, x, y, r: 1 + Math.random() * 1.4, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, max: 0.5 + Math.random() * 0.7, spark: true });
+    }
+  }
+  function fxResize() {
+    if (!fx.canvas) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    fx.w = window.innerWidth; fx.h = window.innerHeight;
+    fx.canvas.width = Math.round(fx.w * dpr); fx.canvas.height = Math.round(fx.h * dpr);
+    fx.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  function fxStart() {
+    fx.canvas = fx.canvas || document.getElementById('fx');
+    if (!fx.canvas) return;
+    fx.ctx = fx.ctx || fx.canvas.getContext('2d');
+    const kind = prefs.fx && !reduceMotion ? theme().fx : null;
+    cancelAnimationFrame(fx.raf);
+    fx.kind = kind;
+    fxResize();
+    fx.ctx.clearRect(0, 0, fx.w, fx.h);
+    fx.parts = [];
+    if (!kind) return;
+    const n = Math.round(FX_COUNT[kind] * Math.min(1, (fx.w * fx.h) / (1280 * 800) + 0.35));
+    for (let i = 0; i < n; i++) fx.parts.push(fxSpawn(kind, true));
+    fx.last = performance.now();
+    fx.raf = requestAnimationFrame(fxFrame);
+  }
+  function fxFrame(now) {
+    const dt = Math.min(0.05, (now - fx.last) / 1000);
+    fx.last = now;
+    const { ctx, kind } = fx;
+    ctx.clearRect(0, 0, fx.w, fx.h);
+    if (kind === 'sparks' && now > fx.burstAt) { fxBurst(); fx.burstAt = now + 1400 + Math.random() * 2600; }
+    const glow = kind !== 'ash' && kind !== 'leaves' && kind !== 'bubbles';
+    ctx.globalCompositeOperation = glow ? 'lighter' : 'source-over';
+    for (let i = fx.parts.length - 1; i >= 0; i--) {
+      const p = fx.parts[i];
+      p.life += dt;
+      if (p.spark) p.vy += 380 * dt;
+      p.x += (p.vx + (kind === 'leaves' ? Math.sin(now / 900 + p.sway) * 26 : kind === 'bubbles' ? Math.sin(now / 600 + p.sway) * 10 : 0)) * dt;
+      p.y += p.vy * dt;
+      p.rot += p.vr * dt;
+      const off = p.y < -40 || p.y > fx.h + 40 || p.x < -40 || p.x > fx.w + 40;
+      if (p.life >= p.max || off) {
+        if (p.spark) fx.parts.splice(i, 1); else fx.parts[i] = fxSpawn(kind, false);
+        continue;
+      }
+      // Fade in over the first second and out over the last
+      const a = Math.max(0, Math.min(1, p.life / 0.8, (p.max - p.life) / 0.8));
+      ctx.fillStyle = p.c; ctx.strokeStyle = p.c;
+      if (p.spark) {
+        ctx.globalAlpha = a; ctx.lineWidth = p.r;
+        ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x - p.vx * 0.035, p.y - p.vy * 0.035); ctx.stroke();
+      } else if (kind === 'bubbles') {
+        ctx.globalAlpha = a * 0.5; ctx.lineWidth = 1.2;
+        ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.stroke();
+        ctx.globalAlpha = a * 0.6; ctx.beginPath(); ctx.arc(p.x - p.r * 0.35, p.y - p.r * 0.35, p.r * 0.22, 0, 6.283); ctx.fill();
+      } else if (kind === 'leaves') {
+        ctx.globalAlpha = a * 0.7;
+        ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot + Math.sin(now / 700 + p.sway) * 0.6);
+        ctx.beginPath(); ctx.ellipse(0, 0, p.r, p.r * 0.45, 0, 0, 6.283); ctx.fill();
+        ctx.globalAlpha = a * 0.35; ctx.strokeStyle = '#0b2012'; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(-p.r, 0); ctx.lineTo(p.r, 0); ctx.stroke();
+        ctx.restore();
+      } else {
+        const tw = kind === 'embers' ? 0.7 + Math.sin(now / 90 + p.sway) * 0.3 : kind === 'ash' ? 0.55 : 0.75 + Math.sin(now / 400 + p.sway) * 0.25;
+        if (glow) { ctx.globalAlpha = a * tw * 0.16; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 3.4, 0, 6.283); ctx.fill(); }
+        ctx.globalAlpha = a * tw * 0.85; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.283); ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+    fx.raf = requestAnimationFrame(fxFrame);
+  }
+  window.addEventListener('resize', () => { clearTimeout(fx.rz); fx.rz = setTimeout(fxStart, 200); });
+
+  /* ---------------------------------------- settings */
+  function renderSettingsModal() {
+    const cur = theme();
+    return `<div class="backdrop" data-action="closeModal">
+      <div class="modal wide settings" role="dialog" aria-modal="true" aria-label="Settings" data-stop>
+        <div class="kicker">Settings</div>
+        <h2>Look and feel</h2>
+        <h3>Theme</h3>
+        <p class="hint">Pick a color of Magic. It changes the colors, the background art and the moving effects. It's saved on this device.</p>
+        <div class="theme-grid">
+          ${THEMES.map((t) => `<button class="theme-card ${t.id === cur.id ? 'on' : ''}" data-action="setTheme" data-v="${t.id}" aria-pressed="${t.id === cur.id}" data-preview="${t.id}">
+            <span class="theme-sw">${t.sw.map((c) => `<i style="background:${c}"></i>`).join('')}</span>
+            <span class="theme-head"><i class="ms ${t.ms} ${t.id === 'chaos' || t.id === 'artifact' ? '' : 'ms-cost'}" aria-hidden="true"></i><b>${t.name}</b><small>${t.land}</small></span>
+            <span class="theme-tag">${t.tag}</span>
+          </button>`).join('')}
+        </div>
+        <h3>Effects</h3>
+        <label class="toggle"><input type="checkbox" data-pref="fx" ${prefs.fx ? 'checked' : ''}><span aria-hidden="true"></span>Moving effects (embers, bubbles, leaves…)${reduceMotion ? ' <small class="hint">(your device asks for less motion, so they stay off)</small>' : ''}</label>
+        <label class="toggle"><input type="checkbox" data-pref="bgArt" ${prefs.bgArt ? 'checked' : ''}><span aria-hidden="true"></span>Background art from a real card in your theme's color</label>
+        <div class="modal-foot">
+          ${prefs.bgArt ? '<button class="ghost" data-action="newArt">🖼️ New background art</button>' : ''}
+          <button class="cta" data-action="closeModal">Done</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  /* ---------------------------------------- card lookup (Scryfall) */
+  const look = { q: '', sugg: [], card: null, face: 0, rulings: null, busy: false, err: '', timer: 0, seq: 0, big: false };
+  const SCRY = 'https://api.scryfall.com';
+  function openLookup() {
+    const root = document.getElementById('lookup-root');
+    if (!root) return;
+    root.innerHTML = `<div class="backdrop lookup-backdrop" data-action="lookupClose">
+      <div class="lookup" role="dialog" aria-modal="true" aria-label="Card lookup" data-stop>
+        <div class="lookup-bar">
+          <span class="lookup-ico" aria-hidden="true">🔎</span>
+          <input type="search" id="cl-q" placeholder="Look up any card…" autocomplete="off" spellcheck="false" aria-label="Card name" value="${esc(look.q)}">
+          <button class="ghost small" data-action="lookupClose">✕ Close</button>
+        </div>
+        <ul id="cl-sugg" class="cl-sugg" role="listbox"></ul>
+        <div id="cl-result" class="cl-result"></div>
+      </div>
+    </div>`;
+    document.body.classList.add('lookup-open');
+    paintLookup();
+    setTimeout(() => { const i = document.getElementById('cl-q'); if (i) { i.focus(); i.select(); } }, 40);
+  }
+  function closeLookup() {
+    const root = document.getElementById('lookup-root');
+    if (root) root.innerHTML = '';
+    document.body.classList.remove('lookup-open');
+    look.sugg = [];
+  }
+  const lookupOpen = () => !!document.querySelector('#lookup-root .lookup');
+  function paintSugg() {
+    const ul = document.getElementById('cl-sugg');
+    if (!ul) return;
+    ul.innerHTML = look.sugg.map((n) => `<li><button class="cl-opt" data-action="lookupPick" data-name="${esc(n)}">${esc(n)}</button></li>`).join('');
+    ul.hidden = !look.sugg.length;
+  }
+  function faceOf(c) {
+    const faces = c.card_faces || [];
+    const f = faces[look.face] || {};
+    const img = (f.image_uris || c.image_uris || (faces[0] && faces[0].image_uris) || {});
+    return { f: faces.length ? f : c, img: img.large || img.normal || '', flips: faces.length > 1 && !!faces[0].image_uris };
+  }
+  function paintLookup() {
+    paintSugg();
+    const box = document.getElementById('cl-result');
+    if (!box) return;
+    if (look.busy) { box.innerHTML = '<p class="cl-msg">Looking it up…</p>'; return; }
+    if (look.err) { box.innerHTML = `<p class="cl-msg">${esc(look.err)}</p>`; return; }
+    const c = look.card;
+    if (!c) { box.innerHTML = '<p class="cl-msg">Start typing a card name and pick it from the list, or press Enter for the top match.</p>'; return; }
+    const { f, img, flips } = faceOf(c);
+    const faces = c.card_faces && !c.card_faces[0].image_uris ? c.card_faces : [f]; // split and adventure cards: show every half
+    const legal = (c.legalities || {}).commander;
+    const legalTag = legal === 'legal' ? '<span class="cl-tag ok">✔ Legal in Commander</span>' : legal === 'banned' ? '<span class="cl-tag bad">⛔ Banned in Commander</span>' : '<span class="cl-tag bad">Not legal in Commander</span>';
+    const tl = c.type_line || f.type_line || '';
+    const canLead = /Legendary.*Creature/.test(tl) || /can be your commander/i.test(c.oracle_text || faces.map((x) => x.oracle_text || '').join(' '));
+    box.innerHTML = `<div class="cl-card">
+        <div class="cl-img ${look.big ? 'big' : ''}">
+          ${img ? `<img src="${esc(img)}" alt="${esc(c.name)}" data-action="lookupBig">` : ''}
+          ${flips ? '<button class="ghost small" data-action="lookupFlip">🔄 Flip</button>' : ''}
+        </div>
+        <div class="cl-info">
+          ${faces.map((x) => `<div class="cl-face">
+            <div class="cl-name"><b>${esc(x.name)}</b> <span class="cl-cost">${x.mana_cost ? symbols(x.mana_cost) : ''}</span></div>
+            <div class="cl-type">${esc(x.type_line || tl)}</div>
+            <p class="cl-oracle">${symbols(x.oracle_text || '')}</p>
+            ${x.power != null ? `<div class="cl-pt">${esc(x.power)}/${esc(x.toughness)}</div>` : ''}${x.loyalty ? `<div class="cl-pt">Loyalty ${esc(x.loyalty)}</div>` : ''}
+          </div>`).join('')}
+          <div class="cl-tags">${legalTag}${canLead && legal === 'legal' ? '<span class="cl-tag ok">👑 Can be your commander</span>' : ''}${c.game_changer ? '<span class="cl-tag">Game Changer</span>' : ''}</div>
+          <div class="cl-actions">
+            <button class="ghost small" data-action="lookupRulings" ${look.rulings ? 'disabled' : ''}>📜 Rulings</button>
+            <a class="ghost small btn-link" href="${esc(c.scryfall_uri || '#')}" target="_blank" rel="noopener">Open on Scryfall ↗</a>
+          </div>
+          ${look.rulings ? `<div class="cl-rulings">${look.rulings.length ? `<ul>${look.rulings.map((r) => `<li>${symbols(r.comment)} <small>(${esc(r.published_at)})</small></li>`).join('')}</ul>` : '<p class="hint">No official rulings for this card.</p>'}</div>` : ''}
+        </div>
+      </div>`;
+  }
+  async function findCard(name) {
+    const seq = ++look.seq;
+    clearTimeout(look.timer);
+    look.busy = true; look.err = ''; look.sugg = []; look.rulings = null; look.face = 0; look.big = false;
+    paintLookup();
+    try {
+      const res = await fetch(`${SCRY}/cards/named?fuzzy=${encodeURIComponent(name)}`, { headers: { Accept: 'application/json' } });
+      const data = await res.json();
+      if (seq !== look.seq) return;
+      look.busy = false;
+      if (res.ok) look.card = data;
+      else {
+        // No single match: offer the closest names instead
+        look.card = null;
+        const near = await autoNames(name).catch(() => []);
+        if (seq !== look.seq) return;
+        look.sugg = near;
+        look.err = near.length ? `"${name}" could be a few cards. Did you mean one of these?` : `Couldn't find a card called "${name}". Check the spelling.`;
+      }
+    } catch (e) {
+      if (seq !== look.seq) return;
+      look.busy = false; look.err = 'Couldn\'t reach Scryfall. Check the internet connection.';
+    }
+    paintLookup();
+  }
+  async function autoNames(q) {
+    const res = await fetch(`${SCRY}/cards/autocomplete?q=${encodeURIComponent(q.trim())}`, { headers: { Accept: 'application/json' } });
+    const data = await res.json();
+    // Drop art-card doubles like "Sol Ring // Sol Ring"
+    return [...new Set(data.data || [])].filter((n) => { const h = n.split(' // '); return h.length < 2 || h[0] !== h[1]; }).slice(0, 8);
+  }
+  function suggest(q) {
+    clearTimeout(look.timer);
+    if (q.trim().length < 2) { look.sugg = []; paintSugg(); return; }
+    look.timer = setTimeout(async () => {
+      try {
+        const names = await autoNames(q);
+        if ((document.getElementById('cl-q') || {}).value !== q) return; // typed on since
+        look.sugg = names;
+        look.suggFor = q.trim();
+        paintSugg();
+      } catch (e) { /* suggestions are a nice-to-have */ }
+    }, 220);
+  }
+  // Enter: the top suggestion if there is one, otherwise Scryfall's best guess
+  function lookupEnter(v) {
+    const fresh = look.suggFor === v ? look.sugg : []; // ignore suggestions for what was typed earlier
+    const exact = fresh.find((n) => n.toLowerCase() === v.toLowerCase());
+    findCard(exact || fresh[0] || v);
+  }
 
   // Players still in the game (life, poison and commander damage all count). Never empty.
   function alivePlayers() {
@@ -168,6 +470,7 @@
   }
 
   function eventPool(phase) {
+    if (isPlain()) return [];
     const m = mode();
     const forced = m.startEvents || [];
     return EVENTS.filter((e) =>
@@ -185,6 +488,8 @@
       // Player-targeted one-off effects make no sense when everyone shares one life total
       (!e.customStatus || !mode().coop || e.coopOk) &&
       (e.id !== 'god_king' || !godKing()) &&
+      (e.action !== 'weather' || !state.statuses.some((s) => s.wx === e.wx)) &&
+      (e.action !== 'bomb' || !state.statuses.some((s) => s.bomb)) &&
       !(e.status && (m.statuses || []).includes(e.status)));
   }
 
@@ -194,6 +499,11 @@
 
   function giveChaosCard(p) {
     const card = CM.generateCard(state.setup.level);
+    const rolls = EVENTS.filter((e) => e.action === 'roll' && e.minLevel <= state.setup.level && !isOff(e.id));
+    if (!isCoop() && rolls.length && Math.random() < 0.2) { // one in five is a ROLL card: casting it makes the whole thing happen
+      const e = pick(rolls);
+      Object.assign(card, { type: 'Sorcery', subtype: 'Roll', color: 'R', cmc: 2, cost: ['1', 'R'], pt: '', glyph: '🎲', name: `Roll! ${e.name.replace(/^Roll for /, '')}`, text: `${e.text}\nAny d20 can break into a d100. Then something insane happens.`, flavor: 'The dice have opinions.', roll: e.id });
+    }
     card.uid = nextId();
     p.chaos.push(card);
     return card;
@@ -241,9 +551,13 @@
       inst.duration = rounds;
     }
     // Events about a real card show that card (fetched from Scryfall by name)
-    if (def.cardRef) { inst.cardRef = def.cardRef; loadCardRef(inst.uid, def.cardRef); }
+    if (def.cardRef) { inst.cardRef = def.cardRef; loadCardRef(inst.uid, def.cardRef, def.tokens ? text : ''); }
 
     switch (action) {
+      case 'roll': setupRoll(inst, def); break;
+      case 'weather': setWeather(inst, def); break;
+      case 'bomb': plantBomb(inst); break;
+      case 'kaiju': inst.kaiju = { phase: 'load', bets: {} }; loadKaiju(inst.uid); break;
       case 'ballot':
       case 'whisper': {
         // With two or more phones linked to players, the vote happens in secret on the phones
@@ -406,7 +720,7 @@
     const e = EVENTS.find((x) => x.id === id);
     const st = e.status ? STATUSES[e.status] : null;
     const ctx = { player: 'a random player', player2: 'another player', active: 'a random player', d4: 'a d4', d6: 'a d6', d20: 'a d20', accent: 'pirate (or another random accent)', keyword: 'a random keyword' };
-    const text = fill(e.autoText || e.text || st.text, ctx).replace(/\s*\(Applied\.\)/g, '');
+    const text = fill(`${e.autoText || e.text || st.text}${e.browse ? ` (${e.browse}.)` : ''}`, ctx).replace(/\s*\(Applied\.\)/g, '');
     return { name: e.name || st.name, icon: e.icon || st.icon, text: text.charAt(0).toUpperCase() + text.slice(1) };
   }
 
@@ -453,9 +767,11 @@
     }
     assignRoles(state.players);
     state.active = rand(0, state.players.length - 1);
-    log(`🎬 ${m.icon} <b>${esc(m.name)}</b> at Level ${s.level} (${level().name}). ${esc(current().name)} goes first.`, 'event');
-    pushInfo('🎲', 'Who goes first?', `${current().name} goes first.${s.auto ? ' Just play Magic. This screen will shout when something happens.' : ''}`);
-    if (s.auto) {
+    const plain = !!m.plain;
+    log(`🎬 ${m.icon} <b>${esc(m.name)}</b>${plain ? '' : ` at Level ${s.level} (${level().name})`}. ${esc(current().name)} goes first.`, 'event');
+    pushInfo('🎲', 'Who goes first?', `${current().name} goes first.${plain ? ' Press "Next turn" to pass the turn. Good luck, have fun.' : s.auto ? ' Just play Magic. This screen will shout when something happens.' : ''}`);
+    if (plain) state.setup.view = 'table'; // a regular game is all about the life counter
+    if (isAuto()) {
       const [a, b] = level().eventSecs;
       state.autoplay = {
         nextEventAt: Date.now() + rand(a, b) * 600, // the first event comes a little sooner
@@ -480,10 +796,10 @@
       const def = EVENTS.find((e) => e.id === id);
       if (def) drawEvent(def, 'start');
     });
-    if (s.startEvents) {
+    if (s.startEvents && !plain) {
       shuffle(eventPool('start')).slice(0, level().startEvents).forEach((def) => drawEvent(def, 'start'));
     }
-    if (s.wild) scheduleWild();
+    if (s.wild && !plain) scheduleWild();
     const tank = state.players.find((p) => p.role === 'tank');
     if (tank) pushInfo('🛡️', 'The Tank', `${tank.name} is the Tank with 100 life. ${ROLES.tank.text}`);
     render();
@@ -509,7 +825,7 @@
   function nextTurn() {
     if (state.queue.length) { toast('Resolve the current event first.'); return; }
     const ps = state.players;
-    const alive = ps.filter((p) => p.life > 0);
+    const alive = ps.filter((p) => !lethal(p)); // out of life, 10 poison or 21 commander damage
     const aliveCount = isCoop() ? ps.length : Math.max(1, alive.length);
 
     // Advance to the next player who is still alive (in co-op everyone stays in)
@@ -517,7 +833,7 @@
     let idx = state.active;
     for (let i = 0; i < ps.length; i++) {
       idx = (idx + dir + ps.length) % ps.length;
-      if (isCoop() || ps[idx].life > 0 || alive.length === 0) break;
+      if (isCoop() || !lethal(ps[idx]) || alive.length === 0) break;
     }
     state.turnInRound += 1;
     if (state.turnInRound >= aliveCount) {
@@ -540,12 +856,14 @@
     state.turn += 1;
     const cur = current();
     log(`▶️ Turn ${state.turn}: <b>${esc(cur.name)}</b>`, 'turn');
+    untapAll(cur.id);
 
     if (hasStatus('dice_upkeep')) {
       const r = rand(1, 6);
       (isCoop() ? state.team : cur).life -= r;
       pushInfo('🎲', 'Gambler\'s Upkeep', `${cur.name} rolled a ${r}: draw ${r} card${r === 1 ? '' : 's'}. ${r} damage applied${isCoop() ? ' to the team' : ''}.`);
     }
+    if (isPlain()) { render(); return; }
     if (Math.random() < level().chaosCardChance) {
       const card = giveChaosCard(cur);
       pushInfo('🃏', 'Chaos Gift', `${cur.name} receives a Chaos Card.`, { card });
@@ -554,6 +872,7 @@
       rollChaos('turn');
     }
     render();
+    turnReminder(cur);
   }
 
   /* ------------------------------------------------------------ interactive */
@@ -672,15 +991,15 @@
     const card = {
       source: 'scryfall', name: c.name, type: c.type_line || (faces[0] && faces[0].type_line) || '',
       text, img: imgs.normal || imgs.large || '', art: imgs.art_crop || '', uri: c.scryfall_uri, artist: c.artist || '',
-      pt: c.power != null ? `${c.power}/${c.toughness}` : '', dfc: faces.length > 1,
+      pt: c.power != null ? `${c.power}/${c.toughness}` : faces[0] && faces[0].power != null ? `${faces[0].power}/${faces[0].toughness}` : '', dfc: faces.length > 1, mv: c.cmc, loyalty: c.loyalty || (faces[0] && faces[0].loyalty) || '',
     };
     if (card.img) { const im = new Image(); im.src = card.img; } // warm the cache so it pops instantly
     return card;
   }
 
-  async function fetchScryfallCard() {
+  async function fetchScryfallCard(spellsOnly) {
     const legal = state.setup.cmdrLegal ? ' f:commander' : '';
-    const q = `${SCRY_BASE}${legal} ${level().wildCap}`.trim();
+    const q = `${SCRY_BASE}${legal}${spellsOnly ? ' (t:instant or t:sorcery)' : ''} ${level().wildCap}`.trim();
     const res = await fetch(SCRYFALL + encodeURIComponent(q), { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`Scryfall ${res.status}`);
     return toCard(await res.json());
@@ -695,14 +1014,19 @@
   }
 
   // Events about a specific real card (Black Lotus, Muraganda Raceway…) show that card
-  function loadCardRef(uid, name) {
+  // tokens: the event's text, if it leaves everyone with a token copy that has to be tracked
+  function loadCardRef(uid, name, tokens) {
+    const game = state;
     scryQueued(async () => {
       const res = await fetch(`https://api.scryfall.com/cards/named?exact=${encodeURIComponent(name)}`, { headers: { Accept: 'application/json' } });
       if (!res.ok) throw new Error('not found');
       return toCard(await res.json());
     }).then((card) => {
+      if (state !== game) return; // a new game started while this was loading
       const inst = state.queue.find((q) => q.uid === uid);
-      if (inst) { inst.refCard = card; render(); }
+      if (inst) inst.refCard = card;
+      if (tokens) putOnBoard(card, tokens);
+      if (inst || tokens) render();
     }).catch(() => { /* the text still explains it */ });
   }
 
@@ -711,7 +1035,7 @@
     const picks = [];
     let chain = Promise.resolve();
     for (let i = 0; i < n; i++) {
-      chain = chain.then(() => scryQueued(fetchScryfallCard)).then((c) => { picks.push(c); }, () => { picks.push(fallbackWildCard()); });
+      chain = chain.then(() => scryQueued(() => fetchScryfallCard())).then((c) => { picks.push(c); }, () => { picks.push(fallbackWildCard()); });
     }
     chain.then(() => {
       const inst = state.queue.find((q) => q.uid === uid);
@@ -781,15 +1105,22 @@
     const [a, b] = level().wildSecs;
     state.wild = { at: Date.now() + rand(a, b) * 1000, pausedLeft: null, card: null };
     const w = state.wild;
-    fetchScryfallCard()
+    fetchScryfallCard(state.setup.wildStay === 'spells')
       .then((c) => { if (state.wild === w) { w.card = c; save(); } })
       .catch(() => { /* fetched again (or replaced by a Chaos Card) when it fires */ });
   }
 
-  function judgeNotes(card, how) {
+  function judgeNotes(card, how, fx, some) {
+    if (fx) {
+      const list = fx.note ? [fx.note] : [];
+      if (fx.usesText) list.push(`Where the text says "${card.name.split(' // ')[0]}" or "this creature", read it as the creature that has the ability. "When this enters" abilities don't trigger for creatures already on the battlefield.`);
+      if (isCoop()) list.push('Co-op: damage and life gain go to the team\'s shared life total.');
+      return list.concat('Anything that truly can\'t happen is skipped. Do the rest. If the table disagrees, majority vote wins.');
+    }
     const t = `${card.type}\n${card.text}`.toLowerCase();
     const n = [];
-    n.push('"You" means each player, each acting for themselves. "Opponent" means each other player' + (isCoop() ? ' (in co-op, the Horde).' : '.'));
+    if (some) n.push('"You" means whoever got this card. "Opponent" means each other player.');
+    else n.push('"You" means each player, each acting for themselves. "Opponent" means each other player' + (isCoop() ? ' (in co-op, the Horde).' : '.'));
     if (/\bx\b/.test(card.text.replace(/\{x\}/gi, ' x '))) n.push(`Any X is ${rand(1, 6) + state.setup.level - 1} (the app rolled it).`);
     if (t.includes('target')) n.push('Each player chooses their own targets. If a player has no legal target, their copy does nothing.');
     if (/enchant (creature|permanent|artifact|land|player)/.test(t)) n.push('Auras: each player attaches theirs to something it could legally enchant. If there\'s nothing legal, they don\'t get one.');
@@ -804,27 +1135,443 @@
     return n;
   }
 
-  function applyWild(card) {
+  // Double-faced and adventure cards: only the front half counts
+  function frontOf(card) {
+    const names = card.name.split(' // ');
+    if (names.length < 2) return card;
+    let text = card.text.split(`\n\n${names[1]}: `)[0];
+    if (text.startsWith(`${names[0]}: `)) text = text.slice(names[0].length + 2);
+    return Object.assign({}, card, { name: names[0], type: card.type.split(' // ')[0], text });
+  }
+
+  // A creature wild card never stays as a creature of its own: one of the effects in js/creatures.js happens instead
+  function creatureEffect(card, rounds, cur) {
+    const size = (card.pt || '').match(/^(\d+)\/([1-9]\d*)$/); // not for */* or 0 toughness
+    const players = alivePlayers();
+    const x = {
+      name: card.name, text: card.text, mv: card.mv, size: !!size, p: size ? Number(size[1]) : 0, q: size ? Number(size[2]) : 0,
+      abilities: CMCues.cuesFor(card).some((c) => c.k !== 'enter'),
+      type: pick((card.type.split('—')[1] || '').trim().split(/\s+/)) || '',
+      rounds, cur, players, level: state.setup.level, coop: isCoop(), all: isCoop() ? 'your team' : 'each player',
+      any: (n) => shuffle(players.slice()).slice(0, n), d: (n) => rand(1, n),
+    };
+    const twist = CMCreatures.chooseTwist(x, ui.forceTwist);
+    ui.forceTwist = null;
+    if (twist && twist.before) twist.before(x);
+    const e = CMCreatures.choose(x, state.wildRecent, ui.forceFx);
+    ui.forceFx = null;
+    state.wildRecent = [e.id, ...(state.wildRecent || [])].slice(0, 10); // no repeats for a while
+    const r = e.make(x);
+    if (twist && twist.after) twist.after(r, x);
+    if (twist && twist.double) {
+      const more = CMCreatures.chooseExtra(x, state.wildRecent);
+      if (more) {
+        state.wildRecent.unshift(more.id);
+        r.text += `\n✌️ And then… ${more.icon} ${more.title} ${more.text}`;
+        r.life = (r.life || []).concat(more.life || []);
+        if (more.note) r.note = `${r.note ? `${r.note} ` : ''}${more.title}: ${more.note}`;
+      }
+    }
+    (r.life || []).forEach((l) => changeLife(l.ids, l.n));
+    return Object.assign(r, { id: e.id, tone: e.tone, icon: e.icon, title: e.title, twist: twist ? { icon: twist.icon, name: twist.name, tag: twist.tag } : null, usesText: !!r.board && r.cues !== false && !!card.text });
+  }
+  function changeLife(ids, n) {
+    if (isCoop()) { state.team.life += n; noteDelta('team', n); return; }
+    (ids === 'all' ? alivePlayers() : ids.map(playerById)).forEach((p) => { p.life += n; noteDelta(String(p.id), n); });
+  }
+  function endHit(s) { if (s.endHit) changeLife('all', -s.endHit); }
+  function bossHit(key, d) {
+    const s = state.statuses.find((x) => x.key === key);
+    if (!s || !s.boss) return;
+    s.boss.hp = Math.max(0, Math.min(s.boss.max, s.boss.hp + d));
+    if (d < 0) ui.bossHitAt = Date.now();
+    if (s.boss.hp > 0) {
+      if (s.boss.rage || s.boss.hp > s.boss.max / 2) return;
+      // Half dead and furious: the boss changes once
+      const rage = pick(CMHappenings.RAGES);
+      s.boss.rage = rage.title;
+      if (rage.act) rage.act(showX(), s);
+      if (rage.stays) s.custom.text += `\n🔥 ${rage.title}: ${rage.text}`;
+      CMStage.flash('rage', 'ENRAGED!');
+      pushInfo('🔥', `${s.custom.card} is enraged: ${rage.title}!`, `${rage.text}${rage.title === 'Tail Swipe' ? ' Life totals are already updated.' : ''}`);
+      return;
+    }
+    CMStage.flash('win', 'Boss defeated!');
+    state.statuses = state.statuses.filter((x) => x !== s);
+    pushInfo('🏆', `${s.custom.card} is defeated!`, 'Whoever landed the last hit draws three cards.');
+  }
+
+  /* ------------------------------------------------------- the big shows (content in js/happenings.js)
+     Roll events and kaiju battles play out inside their alert. Everything on screen is worked out from the saved
+     start time, so a re-render or a page refresh in the middle picks up where it was. */
+  const isShow = (inst) => !!inst && (inst.action === 'roll' || inst.action === 'kaiju');
+  const ROLL_WAIT = 14; // Autopilot: seconds to read before the dice fly
+  const BET_WAIT = 45;
+  // What happenings can do to the game
+  function showX() {
+    const players = alivePlayers();
+    return {
+      players,
+      any: (n) => shuffle(players.slice()).slice(0, n),
+      others: (id) => players.filter((p) => p.id !== id),
+      life: (id, n) => { if (n) changeLife([id], n); },
+      all: (n) => changeLife('all', n),
+      crown: (id) => { state.crowns = state.crowns || {}; state.crowns.monarch = id; },
+      timed: (custom, rounds) => { state.statuses.push(Object.assign(timing(rounds), { key: `wild_${nextId()}`, custom })); },
+      fire: (n, action) => {
+        const calm = eventPool('turn').filter((e) => !['tap_it', 'roll', 'bomb', 'kaiju'].includes(e.action) && e.id !== 'god_king');
+        const wanted = action ? eventPool('turn').filter((e) => e.action === action) : calm;
+        shuffle((wanted.length ? wanted : calm).slice()).slice(0, n).forEach((e) => drawEvent(e, 'turn'));
+      },
+    };
+  }
+
+  function setupRoll(inst, def) {
+    const r = CMHappenings.ROLLS.find((x) => x.id === def.roll);
+    const made = r.setup ? r.setup(showX()) : {};
+    if (made.text) inst.text = made.text;
+    inst.color = r.color;
+    inst.roll = { id: r.id, phase: 'ready', bands: made.bands || r.bands || null, data: made.data || null, who: made.who || alivePlayers().map((p) => p.id), items: null, startedAt: 0, endAt: 0 };
+  }
+  const rollBreak = () => Math.min(0.3, breakoutChance() * 1.5); // roll events crack open more often than plain rolls
+  function startRoll(inst) {
+    const g = inst.roll;
+    if (g.phase !== 'ready') return;
+    let end = 0;
+    g.items = g.who.map(playerById).filter(Boolean).map((p, i) => {
+      const it = { id: p.id, name: p.name, value: rand(1, 20), land: 1300 + i * 280 };
+      if ((dice.forceBreak && i === 0) || Math.random() < rollBreak()) it.broke = typeof dice.forceBreak === 'number' && i === 0 ? dice.forceBreak : rand(1, 100);
+      end = Math.max(end, it.land + (it.broke ? 2900 : 0));
+      return it;
+    });
+    dice.forceBreak = false;
+    g.phase = 'rolling';
+    g.startedAt = Date.now();
+    g.endAt = g.startedAt + end + 700;
+    hush();
+    unlockAudio();
+    render();
+  }
+  function finishRoll(inst) {
+    const g = inst.roll;
+    const r = CMHappenings.ROLLS.find((x) => x.id === g.id);
+    const x = showX();
+    const before = state.players.map((p) => p.life).join();
+    g.phase = 'done';
+    inst.done = true;
+    inst.doneAt = Date.now();
+    g.items.forEach((i) => { i.v = i.broke || i.value; });
+    const lines = [];
+    if (g.bands) {
+      g.items.filter((i) => !i.broke).forEach((i) => {
+        const b = g.bands.find((n) => i.v <= n[0]);
+        if (b[2]) x.life(i.id, b[2]);
+        lines.push({ id: i.id, text: b[1] });
+      });
+    } else r.rank(g.items, x, g.data).forEach((l) => lines.push(l));
+    const broke = g.items.filter((i) => i.broke);
+    broke.forEach((i) => {
+      const p = playerById(i.id);
+      const e = CMHappenings.insaneFor(i.broke);
+      const text = e.text(p);
+      if (e.act) e.act(x, p);
+      lines.push({ hot: true, title: `${p.name} rolled ${i.broke} on a d100: ${e.title}`, text });
+    });
+    if (broke.length) CMStage.flash('insane', CMHappenings.insaneFor(broke[0].broke).title);
+    const touched = before !== state.players.map((p) => p.life).join();
+    g.lines = lines;
+    g.touched = touched;
+    const say = lines.map((l) => (l.hot ? `${l.title}! ${l.text}` : l.id ? `${playerById(l.id).name} ${l.text}.` : l.text)).join(' ');
+    inst.result = say;
+    log(`🎲 <b>${esc(inst.name)}</b> (${g.items.map((i) => `${esc(i.name)} ${i.broke ? `d100: ${i.broke}` : i.value}`).join(', ')}): ${esc(say)}`, 'event');
+    announce({ kind: broke.length ? 'wild' : 'info', icon: '🎲', name: 'The dice have spoken', text: `${say}${touched ? ' Life totals are already updated.' : ''}` });
+    render();
+  }
+  // Where one die is in its little drama right now
+  function dieStage(it, t) {
+    if (t < it.land) return { k: 'roll', n: rand(1, 20) };
+    if (!it.broke || t < it.land + 350) return { k: 'land', n: it.value };
+    if (t < it.land + 1200) return { k: 'break', n: it.value };
+    if (t < it.land + 2700) return { k: 'roll100', n: rand(1, 100) };
+    return { k: 'land100', n: it.broke };
+  }
+  function renderRoll(inst) {
+    const g = inst.roll;
+    const t = g.phase === 'ready' ? -1 : g.phase === 'done' ? 1e9 : Date.now() - g.startedAt;
+    const people = g.items || g.who.map(playerById).filter(Boolean).map((p) => ({ id: p.id, name: p.name }));
+    const cells = people.map((it, i) => {
+      const s = t < 0 ? { k: 'wait', n: '?' } : dieStage(it, t);
+      const hundred = s.k.endsWith('100');
+      const line = g.phase === 'done' && g.lines.filter((l) => l.id === it.id).map((l) => l.text).join(', and ');
+      return `<div class="rr ${s.k}" data-rr="${i}" data-k="${s.k}"><div class="rr-die">${polyHtml(hundred ? 100 : 20, s.n, '')}</div><b>${esc(it.name)}</b>${line ? `<span>${esc(line)}</span>` : ''}</div>`;
+    }).join('');
+    const bands = g.bands && g.phase === 'ready' ? `<ul class="rr-bands">${g.bands.map((b, i) => {
+      const from = i ? g.bands[i - 1][0] + 1 : 1;
+      return `<li><b>${from === b[0] ? from : `${from}–${b[0]}`}</b><span>${esc(b[1])}</span></li>`;
+    }).join('')}</ul>` : '';
+    const extra = g.phase === 'done' ? g.lines.filter((l) => !l.id).map((l) => `<div class="rr-line ${l.hot ? 'hot' : ''}">${l.title ? `<b>🌀 ${esc(l.title)}</b>` : ''}${esc(l.text)}</div>`).join('') : '';
+    return `${bands}<div class="rr-felt ${people.length > 4 ? 'many' : ''}">${cells}</div>${extra}
+      ${g.touched ? '<p class="hint">Life totals are already updated.</p>' : ''}
+      ${g.phase === 'ready' ? `<p class="dice-note">🌀 Each d20 has a ${Math.round(rollBreak() * 100)}% chance to break into a d100, and then something insane happens.</p>` : ''}`;
+  }
+  function paintRoll(inst) {
+    const g = inst.roll;
+    const t = Date.now() - g.startedAt;
+    g.items.forEach((it, i) => {
+      const el = document.querySelector(`[data-rr="${i}"]`);
+      if (!el) return;
+      const s = dieStage(it, t);
+      if (el.dataset.k !== s.k) {
+        if (s.k === 'roll100') el.querySelector('.rr-die').innerHTML = polyHtml(100, s.n, '');
+        el.dataset.k = s.k;
+        el.className = `rr ${s.k}`;
+        if (s.k === 'land' || s.k === 'land100') clack(0.5);
+        if (s.k === 'break') { rumble(); CMStage.flash('crack', ''); }
+      }
+      const num = el.querySelector('.poly-num');
+      if (num) num.textContent = s.n;
+    });
+    if (Date.now() >= g.endAt) finishRoll(inst);
+  }
+
+  function setWeather(inst, def) {
+    const w = CMHappenings.WEATHER.find((x) => x.kind === def.wx);
+    const rounds = rand(1, 2) + level().bonusRounds;
+    state.statuses = state.statuses.filter((s) => !s.wx);
+    state.statuses.unshift(Object.assign(timing(rounds), { key: `weather_${nextId()}`, wx: w.kind, custom: { name: w.name, icon: w.icon, text: w.text, art: w.art, color: w.color, subtype: 'Weather', onEnd: w.end } }));
+    inst.duration = rounds;
+    inst.color = w.color;
+    inst.text = `The weather turns. ${w.text}`;
+  }
+
+  function plantBomb(inst) {
+    const rounds = isAuto() ? 1 : rand(1, 2);
+    state.statuses.unshift(Object.assign(timing(rounds), { key: `bomb_${nextId()}`, bomb: true, custom: { name: 'Time Bomb', icon: '💣', art: inst.art, color: 'R', subtype: 'Bomb',
+      text: 'Nobody knows what\'s inside. When the timer runs out, it goes off.\nAnyone may cut a wire: it might defuse it (you draw two cards), do nothing, or set it off.' } }));
+    inst.duration = rounds;
+  }
+  function explodeBomb(s) {
+    state.statuses = state.statuses.filter((x) => x !== s);
+    const at = state.queue.length;
+    const text = pick(CMHappenings.BOMBS).go(showX());
+    pushInfo('💥', 'BOOM!', text);
+    state.queue.splice(at, 0, state.queue.pop()); // the blast comes before whatever it set off
+    CMStage.flash('boom', 'BOOM!');
+    rumble();
+  }
+  function cutWire(key) {
+    const s = state.statuses.find((x) => x.key === key && x.bomb);
+    if (!s) return;
+    const r = rand(1, 3);
+    if (r === 1) {
+      state.statuses = state.statuses.filter((x) => x !== s);
+      CMStage.flash('win', 'Defused!');
+      pushInfo('✂️', 'Defused!', 'It stops ticking. Whoever cut the wire draws two cards and gets to brag about it.');
+    } else if (r === 2) toast('✂️ <b>Snip.</b><br>Nothing happens. It\'s still ticking…');
+    else explodeBomb(s);
+  }
+
+  /* kaiju battles */
+  function loadKaiju(uid) {
+    const game = state;
+    const q = `${SCRY_BASE} t:creature pow>=5 tou>=4`;
+    const spare = [{ name: 'Grumblethor the Unwashed', type: 'Creature', text: '', img: '', pt: '7/7' }, { name: 'Sir Stompsalot', type: 'Creature', text: '', img: '', pt: '6/8' }];
+    const get = (not, tries) => scryQueued(async () => {
+      const res = await fetch(SCRYFALL + encodeURIComponent(q), { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error(String(res.status));
+      return toCard(await res.json());
+    }).then((c) => (((not && c.name === not.name) || !/^\d+\/\d+$/.test(c.pt)) && tries > 0 ? get(not, tries - 1) : c)).catch(() => spare.find((c) => !not || c.name !== not.name));
+    get(null, 2).then((a) => get(a, 2).then((b) => {
+      if (state !== game) return;
+      const inst = state.queue.find((x) => x.uid === uid);
+      if (!inst) return;
+      const side = (c) => { const [p, t] = c.pt.split('/').map((n) => parseInt(n, 10) || 5); return { name: c.name, img: c.img, p, t, hp: 15 + t * 2 }; };
+      const k = inst.kaiju;
+      k.a = side(a);
+      k.b = side(b);
+      let wins = 0;
+      for (let i = 0; i < 400; i++) if (kaijuFight(k.a, k.b).winner === 'a') wins += 1;
+      k.odds = wins / 400;
+      k.phase = 'bet';
+      k.readyAt = Date.now();
+      render();
+    }));
+  }
+  function kaijuFight(a, b) {
+    const hp = { a: a.hp, b: b.hp };
+    const hits = [];
+    let who = Math.random() < 0.5 ? 'a' : 'b';
+    while (hp.a > 0 && hp.b > 0) {
+      const foe = who === 'a' ? 'b' : 'a';
+      const luck = Math.random();
+      const n = luck < 0.12 ? 0 : (Math.min(14, (who === 'a' ? a : b).p) + rand(0, 6)) * (luck > 0.87 ? 2 : 1);
+      hp[foe] = Math.max(0, hp[foe] - n);
+      hits.push({ who, n, crit: luck > 0.87, a: hp.a, b: hp.b });
+      who = foe;
+    }
+    return { hits, winner: hp.a > 0 ? 'a' : 'b' };
+  }
+  const kaijuPays = (k, on) => ((on === 'a' ? k.odds : 1 - k.odds) < 0.35 ? 2 : 1);
+  const KSTEP = 850;
+  const KLEAD = 900;
+  function startKaiju(inst) {
+    const k = inst.kaiju;
+    if (k.phase !== 'bet') return;
+    Object.assign(k, kaijuFight(k.a, k.b), { phase: 'fight', startedAt: Date.now() });
+    ui.kaijuHit = -1;
+    hush();
+    unlockAudio();
+    render();
+  }
+  function finishKaiju(inst) {
+    const k = inst.kaiju;
+    k.phase = 'done';
+    inst.done = true;
+    inst.doneAt = Date.now();
+    const win = k[k.winner];
+    const won = [];
+    const lost = [];
+    Object.keys(k.bets).forEach((id) => {
+      const p = playerById(Number(id));
+      const bet = k.bets[id];
+      if (!p) return;
+      const n = bet.on === k.winner ? bet.n * kaijuPays(k, bet.on) : -bet.n;
+      changeLife([p.id], n);
+      (n > 0 ? won : lost).push(`${p.name} ${n > 0 ? `gains ${n}` : `loses ${-n}`}`);
+    });
+    inst.result = `${win.name} wins the battle! ${won.concat(lost).length ? `${won.concat(lost).join(', ')}. Life totals are already updated.` : 'Nobody bet, so it was just beautiful violence.'}`;
+    log(`🦖 <b>Kaiju Battle</b>: ${esc(inst.result)}`, 'event');
+    CMStage.flash('win', `${win.name} wins!`);
+    announce({ kind: 'info', icon: '🏆', name: 'Kaiju battle over', text: inst.result });
+    render();
+  }
+  function renderKaiju(inst) {
+    const k = inst.kaiju;
+    if (k.phase === 'load') return '<div class="kj"><div class="ref-loading">The ground is shaking…</div></div>';
+    const shown = k.phase === 'bet' ? -1 : k.phase === 'done' ? k.hits.length - 1 : Math.min(k.hits.length, Math.floor((Date.now() - k.startedAt - KLEAD) / KSTEP) + 1) - 1;
+    const hp = (s) => (shown >= 0 ? k.hits[shown][s] : k[s].hp);
+    const side = (s) => {
+      const f = k[s];
+      const pays = kaijuPays(k, s);
+      return `<div class="kj-side ${s} ${k.phase === 'done' ? (k.winner === s ? 'won' : 'ko') : ''}" data-kj="${s}">
+        <div class="kj-art">${f.img ? `<img src="${esc(f.img)}" alt="">` : '<span>🦖</span>'}</div>
+        <b>${esc(f.name)}</b><small>${f.p}/${f.t}${k.phase === 'bet' ? ` · ${Math.round((s === 'a' ? k.odds : 1 - k.odds) * 100)}% to win${pays > 1 ? ' · <em>pays double</em>' : ''}` : ''}</small>
+        <div class="boss-bar"><i style="width:${((hp(s) / f.hp) * 100).toFixed(1)}%"></i><b>${hp(s)} / ${f.hp}</b></div></div>`;
+    };
+    const bets = k.phase === 'bet' ? `<ul class="kj-bets">${alivePlayers().map((p) => {
+      const bet = k.bets[p.id] || {};
+      const btn = (attr, on, label) => `<button class="small ${on ? 'primary' : 'ghost'}" data-action="bet" data-id="${p.id}" ${attr} aria-pressed="${!!on}">${label}</button>`;
+      return `<li><b>${esc(p.name)}</b><span>${btn('data-on="a"', bet.on === 'a', '◀ Left')}${btn('data-on="b"', bet.on === 'b', 'Right ▶')}</span><span>${[2, 5, 10].map((n) => btn(`data-n="${n}"`, bet.n === n, `${n} ♥`)).join('')}</span></li>`;
+    }).join('')}</ul>` : k.phase === 'done' ? `<div class="result">${esc(inst.result)}</div>` : '';
+    return `<div class="kj">${side('a')}<div class="kj-vs">VS</div>${side('b')}</div>${bets}`;
+  }
+  function paintKaiju(inst) {
+    const k = inst.kaiju;
+    const i = Math.floor((Date.now() - k.startedAt - KLEAD) / KSTEP);
+    if (i >= 0 && i < k.hits.length && i !== ui.kaijuHit) {
+      ui.kaijuHit = i;
+      const h = k.hits[i];
+      ['a', 'b'].forEach((s) => {
+        const el = document.querySelector(`[data-kj="${s}"]`);
+        if (!el) return;
+        el.querySelector('.boss-bar i').style.width = `${((h[s] / k[s].hp) * 100).toFixed(1)}%`;
+        el.querySelector('.boss-bar b').textContent = `${h[s]} / ${k[s].hp}`;
+        el.classList.remove('lunge', 'ouch');
+        void el.offsetWidth;
+        el.classList.add(h.who === s ? 'lunge' : 'ouch');
+        if (h.who !== s) el.insertAdjacentHTML('beforeend', `<span class="kj-dmg ${h.crit ? 'crit' : ''}">${h.n ? `${h.crit ? 'CRIT ' : ''}−${h.n}` : 'Miss!'}</span>`);
+      });
+      document.querySelectorAll('.kj-dmg').forEach((el, n, all) => { if (n < all.length - 2) el.remove(); });
+      clack(h.n ? 0.6 : 0.15);
+      if (h.crit) rumble();
+    }
+    if (i > k.hits.length) finishKaiju(inst);
+  }
+
+  function showFoot(inst) {
+    if (inst.done) return arcadeFoot(inst);
+    const g = inst.roll || inst.kaiju;
+    if (g.phase !== 'ready' && g.phase !== 'bet') return '';
+    return `<div class="modal-foot"><button class="ghost small" data-action="resolve">Skip</button>
+      <button class="cta" data-action="showGo">${inst.roll ? (g.who.length > 1 ? '🎲 Everyone rolls!' : '🎲 Roll!') : '🦖 Fight!'}</button></div>
+      ${isAuto() ? `<p class="dice-note">Starts by itself in <span id="show-count">${showLeft(inst)}</span></p>` : ''}`;
+  }
+  function showLeft(inst) {
+    const from = ui.alertUid === inst.uid ? Math.max(ui.alertStart, (inst.kaiju && inst.kaiju.readyAt) || 0) : Date.now();
+    return mmss(from + (inst.roll ? ROLL_WAIT : BET_WAIT) * 1000 - clock());
+  }
+  function startShow(inst) { if (inst.roll) startRoll(inst); else if (inst.kaiju) startKaiju(inst); }
+  // Runs many times a second, but does nothing unless a show is playing
+  setInterval(() => {
+    const head = state.phase === 'game' ? state.queue[0] : null;
+    if (!isShow(head) || head.done) return;
+    if (head.roll && head.roll.phase === 'rolling') paintRoll(head);
+    if (head.kaiju && head.kaiju.phase === 'fight') paintKaiju(head);
+  }, 70);
+
+  // The board dresses up for whatever is going on: weather, a ticking bomb, a raid boss
+  function syncStage() {
+    const on = state.phase === 'game';
+    const wx = on && state.statuses.find((s) => s.wx);
+    const bomb = on && state.statuses.find((s) => s.bomb);
+    const boss = on && state.statuses.find((s) => s.boss);
+    CMStage.set({
+      weather: wx ? wx.wx : '',
+      bomb: !bomb ? '' : (bomb.until ? bomb.until - clock() < 45000 : bomb.left <= 1) ? 'fast' : 'slow',
+      boss: !boss ? '' : boss.boss.rage ? 'rage' : 'on',
+      motion: prefs.fx && !reduceMotion,
+    });
+  }
+  function weatherBanner() {
+    const s = state.statuses.find((x) => x.wx);
+    return s ? `<button class="wx-banner" data-action="effectInfo" data-key="${esc(s.key)}"><span>${s.custom.icon}</span><b>${esc(s.custom.name)}</b><em>${symbols(s.custom.text)}</em><i ${s.until ? `data-until-status="${esc(s.key)}"` : ''}>${statusLeftLabel(s)}</i></button>` : '';
+  }
+
+  // Who gets a noncreature wild card? Usually everyone, but not always.
+  function wildWho() {
+    const ps = alivePlayers();
+    const kind = ui.forceWho || pick(['all', 'all', 'all', 'all', 'all', 'lucky', 'underdog', 'snub', 'roll', 'roll']);
+    if (kind === 'all' || isCoop() || ps.length < 2) return null;
+    const one = (p, intro) => ({ ids: [p.id], names: p.name, intro });
+    if (kind === 'lucky') { const p = pick(ps); return one(p, `🍀 Fate picks one lucky player: ${p.name}!`); }
+    if (kind === 'underdog') { const p = ps.slice().sort((a, b) => a.life - b.life)[0]; return one(p, `🐕 This one goes to the player with the least life: ${p.name}.`); }
+    if (kind === 'snub' && ps.length > 2) {
+      const out = pick(ps);
+      const rest = ps.filter((p) => p !== out);
+      return { ids: rest.map((p) => p.id), names: rest.map((p) => p.name).join(', '), intro: `🙅 Everyone except ${out.name}, who draws a card instead.` };
+    }
+    let rolls;
+    let hi;
+    do { rolls = ps.map((p) => ({ p, r: rand(1, 20) })); hi = Math.max(...rolls.map((r) => r.r)); } while (rolls.filter((r) => r.r === hi).length > 1);
+    const win = rolls.find((r) => r.r === hi).p;
+    return one(win, `🎲 Roll-off! ${rolls.map((r) => `${r.p.name} ${r.r}`).join(', ')}. ${win.name} wins it.`);
+  }
+
+  function applyWild(full) {
+    const card = frontOf(full);
     const t = card.type.toLowerCase();
     const cur = current().name;
-    const rounds = rand(2, 3) + level().bonusRounds;
+    let rounds = rand(2, 3) + level().bonusRounds;
     const name = card.name;
     let how;
     let text;
-    if (t.includes('instant') || t.includes('sorcery')) {
+    let fx = null; // what a creature does
+    const who = t.includes('creature') ? null : wildWho(); // null: everyone
+    if (t.includes('creature')) {
+      fx = creatureEffect(card, rounds, cur);
+      how = 'creature';
+      text = fx.text;
+      if (fx.rounds) rounds = fx.rounds + level().bonusRounds;
+    } else if (t.includes('instant') || t.includes('sorcery')) {
       how = 'cast';
-      text = `Instant speed, right now! Starting with ${cur} and going in turn order, every player casts a copy of ${name} without paying its mana cost.`;
+      text = who ? `Instant speed, right now! ${who.intro} ${who.names} ${who.ids.length > 1 ? 'each cast' : 'casts'} a copy of ${name} without paying its mana cost.`
+        : `Instant speed, right now! Starting with ${cur} and going in turn order, every player casts a copy of ${name} without paying its mana cost.`;
     } else if (t.includes('land')) {
       how = 'token';
       text = `Every player creates an untapped token that's a copy of ${name}.`;
     } else if (t.includes('planeswalker')) {
       how = 'token';
       text = `Every player creates a token copy of ${name} and may activate one of its loyalty abilities right now, at instant speed.`;
-    } else if (t.includes('creature')) {
-      how = pick(['token', 'token', 'emblem', 'mercenary']);
-      if (how === 'token') text = `Every player creates a token that's a copy of ${name}. It has haste.`;
-      else if (how === 'mercenary') text = `Every player creates a token copy of ${name}. They're mercenaries: in ${rounds} rounds, everyone sacrifices them.`;
-      else text = `For ${rounds} rounds, every creature on the battlefield has all the abilities of ${name}. Power and toughness don't change.\nAbilities: ${card.text}`;
     } else {
       // Auras and Equipment only make sense attached to something, so they're always token copies
       how = /aura|equipment/.test(t) ? 'token' : pick(['token', 'emblem']);
@@ -832,20 +1579,124 @@
         ? `Every player creates a token that's a copy of ${name}.`
         : `For ${rounds} rounds, every player has an emblem with ${name}'s rules text. Read "this" as the emblem.\nEmblem text: ${card.text}`;
     }
-    if (how === 'emblem' || how === 'mercenary') {
-      state.statuses.push(Object.assign(timing(rounds), {
-        key: `wild_${nextId()}`,
+    // Emblems are always for everyone
+    if (how === 'token' && who) text = text.replace('Every player creates', () => `${who.intro} ${who.names} ${who.ids.length > 1 ? 'each create' : 'creates'}`);
+    if (how === 'token' && state.setup.wildStay === 'timed') how = 'mercenary';
+    if (how === 'mercenary') text += ` They're only here for a while: in ${rounds} rounds, everyone sacrifices them.`;
+    const timed = how === 'emblem' || how === 'mercenary' || !!(fx && fx.board);
+    let key = '';
+    if (timed) {
+      key = `wild_${nextId()}`;
+      state.statuses.push(Object.assign(timing(rounds), fx && fx.boss ? { boss: { hp: fx.boss, max: fx.boss }, endHit: fx.endHit } : {}, {
+        key,
         custom: {
-          name, icon: '🃏', img: card.img || '', artUrl: card.art || '', artist: card.artist || '',
-          color: 'M', subtype: how === 'emblem' ? 'Emblem' : 'Mercenaries',
-          // Always show what the card actually does, so nobody has to remember it
-          text: how === 'emblem' ? text
-            : `Every player has a mercenary token copy of ${name}. Everyone sacrifices them when this ends.\n${card.type}${card.pt ? ` · ${card.pt}` : ''}\n${card.text}`,
-          onEnd: how === 'mercenary' ? `Everyone sacrifices their copy of ${name}.` : '',
+          name: fx ? `${fx.title}: ${name}` : name, card: name, icon: fx ? fx.icon : '🃏', img: card.img || '', artUrl: card.art || '', artist: card.artist || '',
+          color: 'M', subtype: fx ? { bad: 'Threat', good: 'Blessing', weird: 'Mutation' }[fx.tone] : how === 'emblem' ? 'Emblem' : 'Mercenaries',
+          text: fx ? fx.board : text, cues: fx && fx.cues === false ? [] : CMCues.cuesFor(card),
+          onEnd: how === 'mercenary' ? `Everyone sacrifices their copy of ${name}.` : fx ? fx.onEnd || '' : '',
         },
       }));
     }
-    return { how, text, rounds: how === 'emblem' || how === 'mercenary' ? rounds : undefined };
+    if (how === 'token' || how === 'mercenary') putOnBoard(card, text, key, who && { hold: who.ids });
+    if (fx && fx.hold) putOnBoard(card, text, key, fx);
+    return { how, text, fx, some: !!who && how !== 'emblem', rounds: timed ? rounds : undefined };
+  }
+
+  /* ------------------------------------------- wild cards in front of each player
+     Nobody has the real card, so the app remembers it: who still has a copy, whether it's tapped, its counters,
+     and what it does. Every screen (board state, table view, phones) draws from state.board. */
+  const CUE_LABEL = {
+    turn: ['⏰', 'Every turn'], trigger: ['👀', 'Watch for this'], use: ['👆', 'You can use this'],
+    always: ['♾️', 'Always on'], enter: ['✨', 'Only when it arrived'],
+  };
+  // fx: not a card of its own, but something a creature the player chose has or turned into (js/creatures.js, hold)
+  function putOnBoard(card, note, statusKey, fx) {
+    const n = parseInt(card.loyalty, 10) || 0;
+    state.board = state.board || [];
+    state.board.unshift({
+      uid: nextId(), name: card.name, type: card.type, pt: card.pt || '', img: card.img || '', art: card.art || '', text: card.text,
+      note, statusKey: statusKey || '', grant: (fx && fx.holdNote) || '', cues: CMCues.cuesFor(card),
+      have: Object.fromEntries(alivePlayers().filter((p) => !fx || fx.hold === 'all' || fx.hold.includes(p.id)).map((p) => [p.id, { tapped: false, n }])),
+    });
+  }
+  const holders = (b) => state.players.filter((p) => b.have[p.id] && !lethal(p));
+  const liveBoard = () => (state.board || []).filter((b) => holders(b).length);
+  const heldBy = (p) => liveBoard().filter((b) => b.have[p.id]);
+  // Temporary copies have a timer in state.statuses; the board card shows it, so it isn't listed twice
+  const looseStatuses = () => state.statuses.filter((s) => !(state.board || []).some((b) => b.statusKey && b.statusKey === s.key));
+  const whoHas = (ps) => (ps.length >= alivePlayers().length ? 'Everyone' : ps.map((p) => p.name).join(', '));
+
+  function setPerm(uid, pid, act, d) {
+    const b = (state.board || []).find((x) => x.uid === uid);
+    const p = playerById(pid);
+    if (!b || !p) return false;
+    const mine = b.have[pid];
+    if (act === 'back' && !mine) b.have[pid] = { tapped: false, n: 0 };
+    else if (!mine) return false;
+    else if (act === 'gone') delete b.have[pid];
+    else if (act === 'tap') mine.tapped = !mine.tapped;
+    else if (act === 'n') mine.n = Math.max(0, Math.min(999, mine.n + (Number(d) < 0 ? -1 : 1)));
+    else return false;
+    if (act === 'gone') log(`🪦 ${esc(p.name)} no longer has <b>${esc(b.name)}</b>.`, 'info');
+    return true;
+  }
+  function untapAll(pid) { (state.board || []).forEach((b) => { if (b.have[pid]) b.have[pid].tapped = false; }); }
+  // Cards nobody has any more leave the board (but not while their window is open, so a wrong tap can be undone)
+  function pruneBoard() {
+    const keep = (b) => Object.keys(b.have).length || (ui.modal === 'held' && ui.heldUid === b.uid);
+    const gone = (state.board || []).filter((b) => !keep(b));
+    if (!gone.length) return;
+    state.board = state.board.filter(keep);
+    gone.forEach((b) => { if (b.statusKey) state.statuses = state.statuses.filter((s) => s.key !== b.statusKey); });
+  }
+
+  function cueList(cues, cls) {
+    return `<ul class="cues ${cls || ''}">${Object.keys(CUE_LABEL).map((k) => (cues || []).filter((c) => c.k === k)
+      .map((c) => `<li class="cue-${k}"><b>${CUE_LABEL[k][0]} ${CUE_LABEL[k][1]}</b><span>${symbols(c.text)}</span></li>`).join('')).join('')}</ul>`;
+  }
+  // What's worth saying out loud: skips one-time arrivals and plain keywords like "Flying"
+  function livelyCues(cues) {
+    const live = (cues || []).filter((c) => c.k === 'turn' || c.k === 'trigger' || c.k === 'use');
+    return live.length ? live : (cues || []).filter((c) => c.k === 'always' && c.text.length > 30);
+  }
+
+  // Manual mode knows whose turn it is, so it can name exactly what triggers now
+  function turnReminder(cur) {
+    if (isPlain()) return;
+    const items = [];
+    // A planeswalker is one reminder, not one per ability
+    const due = (c, i, all) => c.k === 'turn' || (c.loyal && all.findIndex((x) => x.loyal) === i);
+    const say = (c) => (c.loyal ? 'You may use one loyalty ability.' : c.text);
+    liveBoard().forEach((b) => {
+      const hs = holders(b);
+      const others = hs.filter((p) => p !== cur);
+      b.cues.filter(due).forEach((c) => {
+        const who = [];
+        if (hs.includes(cur) && !c.opp) who.push(cur);
+        if (c.opp || c.each) who.push(...others);
+        if (who.length) items.push({ who: who.map((p) => p.name).join(', '), name: b.name, text: say(c) });
+      });
+    });
+    state.statuses.forEach((s) => {
+      if (looseStatuses().includes(s) && s.custom) (s.custom.cues || []).filter(due).forEach((c) => items.push({ who: c.opp ? 'Everyone else' : c.each ? 'Everyone' : cur.name, name: s.custom.name, text: c.text }));
+    });
+    if (!items.length) return;
+    toast(`⏰ <b>Don't forget</b>${items.slice(0, 4).map((i) => `<br><b class="t-sm">${esc(i.who)} · ${esc(i.name)}</b><br>${symbols(i.text)}`).join('')}${items.length > 4 ? `<br>…and ${items.length - 4} more` : ''}`, 9000);
+    if (!state.queue.length) sayShort(`${cur.name}, don't forget ${[...new Set(items.map((i) => i.name))].slice(0, 4).join(', ')}.`);
+  }
+
+  // Autopilot doesn't know whose turn it is, so every few minutes it brings up one card that's still out there
+  const NUDGE_SECS = 240;
+  function nudge() {
+    const items = liveBoard().map((b) => ({ who: whoHas(holders(b)), name: b.name, cues: livelyCues(b.cues) }))
+      .concat(looseStatuses().filter((s) => s.custom && s.custom.cues).map((s) => ({ who: 'Everyone', name: s.custom.name, cues: livelyCues(s.custom.cues) })))
+      .filter((i) => i.cues.length);
+    if (!items.length) return;
+    const a = state.autoplay;
+    a.nudgeIdx = ((a.nudgeIdx == null ? -1 : a.nudgeIdx) + 1) % items.length;
+    const it = items[a.nudgeIdx];
+    toast(`🧠 <b>Still in play: ${esc(it.name)}</b><br><b class="t-sm">${esc(it.who)}</b><br>${it.cues.slice(0, 3).map((c) => `${CUE_LABEL[c.k][0]} ${symbols(c.text)}`).join('<br>')}`, 10000);
+    sayShort(`Don't forget ${it.name}. ${speakable(it.cues[0].text)}`);
   }
 
   async function fireWild() {
@@ -854,7 +1705,7 @@
     const pending = state.wild;
     let card = pending && pending.card;
     if (!card) {
-      try { card = await fetchScryfallCard(); } catch (e) {
+      try { card = await fetchScryfallCard(state.setup.wildStay === 'spells'); } catch (e) {
         card = fallbackWildCard();
         toast('Couldn\'t reach Scryfall, so here\'s a homemade Chaos Card instead.');
       }
@@ -862,21 +1713,16 @@
     if (state.phase !== 'game') { ui.wildFiring = false; return; }
     const app = applyWild(card);
     const inst = {
-      uid: nextId(), kind: 'wild', icon: '🃏', name: `Wild Card: ${card.name}`,
-      text: app.text, wild: card, notes: judgeNotes(card, app.how),
+      uid: nextId(), kind: 'wild', icon: app.fx ? app.fx.icon : '🃏', name: app.fx ? `${app.fx.title} ${app.fx.title.endsWith('!') ? '' : '· '}${card.name}` : `Wild Card: ${card.name}`,
+      fx: app.fx ? { title: app.fx.title, icon: app.fx.icon, tone: app.fx.tone, twist: app.fx.twist } : null,
+      text: app.text, wild: card, notes: judgeNotes(card, app.how, app.fx, app.some),
     };
     if (app.rounds !== undefined) inst.duration = app.rounds;
-    // Token copies stay on the battlefield, so keep them visible on the Board State until cleared
-    if (app.how === 'token') {
-      state.board = state.board || [];
-      state.board.unshift({ uid: nextId(), name: card.name, type: card.type, img: card.img || '', text: card.text, note: app.text });
-      state.board = state.board.slice(0, 8);
-    }
     // Instant speed: jump the queue, unless someone is in the middle of a mini-game
     const head = state.queue[0];
-    if (head && INTERACTIVE.includes(head.action) && !head.done) state.queue.splice(1, 0, inst);
+    if (head && (INTERACTIVE.includes(head.action) || isShow(head)) && !head.done) state.queue.splice(1, 0, inst);
     else state.queue.unshift(inst);
-    log(`🃏 <b>Wild card: ${esc(card.name)}</b> (${esc(card.type)}). ${esc(app.text)}`, 'event');
+    log(`${app.fx ? app.fx.icon : '🃏'} <b>${app.fx ? esc(inst.name) : `Wild card: ${esc(card.name)}`}</b> (${esc(card.type)}). ${esc(app.text)}`, 'event');
     if (state.setup.wild) scheduleWild(); else state.wild = null;
     ui.wildFiring = false;
     render();
@@ -894,13 +1740,22 @@
   // (wild cards fire from the master clock: see tick())
 
   // A random piece of real Magic art (via Scryfall) sets the mood behind the page, with artist credit
-  async function loadBackdropArt() {
-    const KEY = 'chaosmagic.art';
+  // The art matches the theme's color, and each theme remembers its own piece for the session
+  async function loadBackdropArt(fresh) {
+    const bgEl = document.getElementById('bg-art');
+    const creditEl = document.getElementById('art-credit');
+    if (!prefs.bgArt) {
+      if (bgEl) bgEl.classList.remove('on');
+      if (creditEl) creditEl.innerHTML = '';
+      return;
+    }
+    const t = theme();
+    const KEY = `chaosmagic.art.${t.id}`;
     let art = null;
-    try { art = JSON.parse(sessionStorage.getItem(KEY)); } catch (e) { art = null; }
+    if (!fresh) try { art = JSON.parse(sessionStorage.getItem(KEY)); } catch (e) { art = null; }
     if (!art) {
       try {
-        const q = 'game:paper unique:art is:hires -is:funny -t:token (t:land or t:planeswalker or t:dragon or t:legendary)';
+        const q = `game:paper unique:art is:hires -is:funny -t:token ${t.art}`;
         const res = await fetch(SCRYFALL + encodeURIComponent(q), { headers: { Accept: 'application/json' } });
         if (!res.ok) return;
         const c = await res.json();
@@ -911,10 +1766,16 @@
         sessionStorage.setItem(KEY, JSON.stringify(art));
       } catch (e) { return; }
     }
-    const bg = document.getElementById('bg-art');
+    if (prefs.theme !== t.id) return; // the theme changed while this was loading
+    const bg = bgEl;
     if (bg) {
       const im = new Image();
-      im.onload = () => { bg.style.backgroundImage = `url("${art.img}")`; bg.classList.add('on'); };
+      im.onload = () => {
+        if (prefs.theme !== t.id || !prefs.bgArt) return;
+        // Fade the old art out, then the new one in
+        bg.classList.remove('on');
+        setTimeout(() => { bg.style.backgroundImage = `url("${art.img}")`; bg.classList.add('on'); }, bg.style.backgroundImage ? 700 : 0);
+      };
       im.src = art.img;
     }
     const credit = document.getElementById('art-credit');
@@ -941,12 +1802,12 @@
 
   /* ------------------------------------------------------------------ toast */
   let toastTimer = null;
-  function toast(html) {
+  function toast(html, ms) {
     const t = $('#toast');
     t.innerHTML = html;
     t.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('show'), 3200);
+    toastTimer = setTimeout(() => t.classList.remove('show'), ms || 3200);
   }
 
   /* ------------------------------------------------------------- rendering */
@@ -1027,8 +1888,8 @@
         <h1 class="title">Chaos<span>Magic</span></h1>
         <p class="tagline">Random events · Table-wide effects · Real cards from the multiverse</p>
         <p class="lede">Put this screen in the middle of the table and play Magic. When chaos strikes, it chimes, reads it out loud and tells everyone what just changed.</p>
-        <button class="cta" data-action="start">Unleash the chaos</button>
-        <p class="hero-sub"><b>${esc(m.name)}</b> · Level ${s.level} ${L.name} · ${s.names.filter((n) => n.trim()).length} players · ${s.auto ? 'Autopilot' : 'Manual'}<br><span>Change anything below, or just hit the button.</span></p>
+        <button class="cta" data-action="start">${m.plain ? 'Start the game' : 'Unleash the chaos'}</button>
+        <p class="hero-sub"><b>${esc(m.name)}</b>${m.plain ? '' : ` · Level ${s.level} ${L.name}`} · ${s.names.filter((n) => n.trim()).length} players${m.plain ? ` · ${esc(s.baseLife)} life` : ` · ${s.auto ? 'Autopilot' : 'Manual'}`}<br><span>Change anything below, or just hit the button.</span></p>
       </header>
 
       <div class="panel">
@@ -1036,12 +1897,15 @@
         <div class="mode-grid">${modeCards}</div>
       </div>
 
-      <div class="panel">
+      ${m.plain ? `<div class="panel plain-note">
+        <h2 class="sect"><span class="step">II</span> No chaos</h2>
+        <p class="hint">Regular Magic turns off everything random: no events, no wild cards, no Chaos Cards, no d100 breakouts. You get the full-screen table view with life, poison, commander damage, Monarch and Initiative, a turn tracker, and the dice tray.</p>
+      </div>` : `<div class="panel">
         <h2 class="sect"><span class="step">II</span> Chaos level</h2>
         <div class="level-grid">${levelCards}</div>
-      </div>
+      </div>`}
 
-      <div class="panel">
+      <div class="panel" ${m.plain ? 'hidden' : ''}>
         <h2 class="sect"><span class="step">III</span> How it runs</h2>
         <div class="run-grid">
           ${run(s.auto, '1', 'Autopilot', 'One click to start. Events, effects and wild cards fire on timers. The screen chimes and reads each one out. You never have to touch it.', '⏱️')}
@@ -1052,9 +1916,17 @@
           ${toggle('speech', 'Read events out loud')}
           ${toggle('wild', 'Wild cards: real random cards from Scryfall hit the whole table (needs internet)')}
           ${toggle('cmdrLegal', 'Wild cards only pull Commander-legal cards')}
+          ${toggle('nudge', 'Remind the table about wild cards that are still in play')}
           ${toggle('startEvents', 'Roll game-start events')}
           ${toggle('phones', 'Phone mini-games: players scan a QR code to join Tap It! rounds (needs internet)')}
 
+        </div>
+        <div class="voice-row">
+          <label>When a wild card is a noncreature permanent
+            <select data-setup="wildStay">
+              ${[['stay', 'Copies stay until they\'re destroyed'], ['timed', 'Copies leave after a few rounds'], ['spells', 'Never: only instants and sorceries (no creatures either)']]
+                .map(([v, label]) => `<option value="${v}" ${s.wildStay === v ? 'selected' : ''}>${label}</option>`).join('')}
+            </select></label>
         </div>
         ${s.speech ? `<div class="voice-row">
           <label>Narrator voice
@@ -1072,20 +1944,22 @@
 
       <div class="setup-cols">
         <div class="panel">
-          <h2 class="sect"><span class="step">IV</span> Players <small>in turn order</small></h2>
+          <h2 class="sect"><span class="step">${m.plain ? 'III' : 'IV'}</span> Players <small>in turn order</small></h2>
           <div class="names">${names}</div>
           <button class="ghost" data-action="addPlayer" ${s.names.length >= 8 ? 'disabled' : ''}>+ Add player</button>
         </div>
         <div class="panel">
-          <h2 class="sect"><span class="step">V</span> ${m.coop ? 'The Horde' : 'Starting life'}</h2>
+          <h2 class="sect"><span class="step">${m.plain ? 'IV' : 'V'}</span> ${m.coop ? 'The Horde' : 'Starting life'}</h2>
           ${coopFields}
         </div>
       </div>
 
       <div class="start-row">
-        <button class="cta" data-action="start">Unleash the chaos</button>
+        <button class="cta" data-action="start">${m.plain ? 'Start the game' : 'Unleash the chaos'}</button>
         <button class="ghost" data-action="rules">How it works</button>
         <button class="ghost" data-action="events">📚 Browse events${prefs.custom.length ? ` · ${prefs.custom.length} of yours` : ''}</button>
+        <button class="ghost" data-action="lookup">🔎 Look up a card</button>
+        <button class="ghost" data-action="settings">⚙️ Settings · <i class="ms ${theme().ms}" aria-hidden="true"></i> ${theme().name} theme</button>
       </div>
     </section>`;
   }
@@ -1104,11 +1978,15 @@
     return { color: l[0], art: l[1], artUrl: '', artist: '', subtype: l[2] };
   }
 
+  const bossBar = (s) => (s.boss ? `<div class="boss"><div class="boss-bar"><i style="width:${((s.boss.hp / s.boss.max) * 100).toFixed(1)}%"></i><b>${s.boss.hp} / ${s.boss.max} HP</b></div>
+    <div class="boss-btns">${[-10, -5, -1, 1].map((d) => `<button data-action="bossHit" data-key="${esc(s.key)}" data-d="${d}" aria-label="Boss HP ${d}">${d > 0 ? '+' : ''}${d}</button>`).join('')}</div></div>` : '');
+  const wireBtn = (s) => (s.bomb ? `<button class="wire" data-action="cutWire" data-key="${esc(s.key)}">✂️ Cut a wire</button>` : '');
   function renderEffects(compact) {
-    if (!state.statuses.length) {
-      return `<p class="empty">Nothing extra is in effect. Normal Magic rules… for now.</p>`;
+    const list = looseStatuses();
+    if (!list.length) {
+      return liveBoard().length ? '' : `<p class="empty">Nothing extra is in effect. Normal Magic rules… for now.</p>`;
     }
-    return state.statuses.map((s) => {
+    return list.map((s) => {
       const d = statusDef(s);
       const lk = effectLook(s);
       const pct = s.until && s.total ? Math.max(0, Math.min(100, ((s.until - clock()) / s.total) * 100)) : 100;
@@ -1116,7 +1994,7 @@
         ? `style="background-image:url('${esc(lk.artUrl)}')"`
         : `data-art="${esc(lk.art)}" ${artStyle(lk.art)}`;
       const credit = lk.artUrl ? (lk.artist ? `Illus. ${esc(lk.artist)}` : '') : artCredit(lk.art);
-      return `<article class="ecard c-${lk.color.toLowerCase()} ${compact ? 'compact' : ''} ${s.left === null ? 'permanent' : ''}">
+      return `<article data-hold="status:${esc(s.key)}" class="ecard ${s.bomb ? 'bomb-card' : ''} ${s.boss ? `boss-card ${s.boss.rage ? 'raging' : ''} ${Date.now() - (ui.bossHitAt || 0) < 300 ? 'hit' : ''}` : ''} c-${lk.color.toLowerCase()} ${compact ? 'compact' : ''} ${s.left === null ? 'permanent' : ''}">
         <div class="ec-frame">
           <div class="ec-title"><span class="ec-name">${esc(d.name)}</span><span class="ec-icon" aria-hidden="true">${d.icon}</span></div>
           <div class="ec-art ${lk.artUrl || (arts[lk.art] && arts[lk.art].img) ? 'has-art' : ''}" ${artAttr}>
@@ -1124,6 +2002,7 @@
           </div>
           <div class="ec-type"><span>ChaosMagic — ${esc(lk.subtype)}</span><i class="ms ms-chaos" aria-hidden="true"></i></div>
           <div class="ec-text">${symbols(d.text)}${d.flavor ? `<i class="ec-flavor">“${esc(d.flavor)}”</i>` : ''}</div>
+          ${bossBar(s)}${wireBtn(s)}
           ${kwChips(d.text)}
           <div class="ec-foot">
             <span class="ec-credit" ${lk.artUrl ? '' : `data-art-credit="${esc(lk.art)}"`}>${credit}</span>
@@ -1136,6 +2015,90 @@
       </article>`;
     }).join('');
   }
+  // Wild cards still on the battlefield: the card, what to remember about it, and who still has one
+  function renderBoardCards() {
+    const list = liveBoard();
+    if (!list.length) return '';
+    return `<h3 class="board-sub">Wild cards on the battlefield <small>(hold a card to see it full screen, tap it to change who has it)</small></h3>
+      <div class="board-cards">${list.map((b) => {
+        const s = b.statusKey && state.statuses.find((x) => x.key === b.statusKey);
+        return `<article class="board-card" data-hold="board:${b.uid}">
+          <button class="bc-img" data-action="held" data-uid="${b.uid}" aria-label="Show ${esc(b.name)}">${b.img ? `<img src="${esc(b.img)}" alt="">` : '<i class="ms ms-chaos"></i>'}</button>
+          <div class="bc-info">
+            <b class="bc-name">${esc(b.name)}</b>
+            ${b.grant ? `<small class="muted">${esc(b.grant)}</small>` : ''}
+            ${cueList(b.cues.filter((c) => c.k !== 'enter'), 'small')}
+            <div class="bc-who">${holders(b).map((p) => {
+              const h = b.have[p.id];
+              return `<button class="bc-chip ${h.tapped ? 'tapped' : ''}" data-action="held" data-uid="${b.uid}">${esc(p.name)}${h.n ? ` · ${h.n}` : ''}${h.tapped ? ' · tapped' : ''}</button>`;
+            }).join('')}</div>
+            ${s ? `<div class="bc-left">⌛ ${b.grant ? 'Ends' : 'Leaves'} in <span ${s.until ? `data-until-status="${esc(s.key)}"` : ''}>${statusLeftLabel(s)}</span></div>` : ''}
+          </div>
+          <button class="board-x" data-action="clearBoard" data-uid="${b.uid}" title="Everyone's copy is gone" aria-label="Remove every copy of ${esc(b.name)}">✕</button>
+        </article>`;
+      }).join('')}</div>`;
+  }
+
+  function renderHeldModal() {
+    const b = (state.board || []).find((x) => x.uid === ui.heldUid);
+    if (!b) { ui.modal = null; return ''; }
+    const rows = state.players.filter((p) => b.have[p.id] || !lethal(p)).map((p) => {
+      const h = b.have[p.id];
+      const at = `data-action="perm" data-uid="${b.uid}" data-id="${p.id}"`;
+      return `<li class="${h ? '' : 'gone'}"><b>${esc(p.name)}</b>${h && b.grant ? `<span class="muted">on their chosen creature</span><button class="ghost small" ${at} data-act="gone">🪦 Creature gone</button>` : h ? `
+        <button class="small ${h.tapped ? 'primary' : 'ghost'}" ${at} data-act="tap">${h.tapped ? '💤 Tapped' : 'Tap'}</button>
+        <span class="held-n"><button class="ghost small" ${at} data-act="n" data-d="-1" aria-label="One counter less">−</button><em title="Counters">${h.n}</em><button class="ghost small" ${at} data-act="n" data-d="1" aria-label="One counter more">+</button></span>
+        <button class="ghost small" ${at} data-act="gone">🪦 Gone</button>`
+        : `<span class="muted">doesn't have it</span><button class="ghost small" ${at} data-act="back">Give it back</button>`}</li>`;
+    }).join('');
+    return `<div class="backdrop" data-action="closeModal">
+      <div class="modal wide wild-modal" role="dialog" aria-modal="true" aria-labelledby="held-title" data-stop>
+        <div class="wild-layout">
+          <div class="wild-visual">${b.img ? `<img class="wild-img" src="${esc(b.img)}" alt="${esc(b.name)}: ${esc(b.text)}">` : ''}</div>
+          <div class="wild-info">
+            <h2 id="held-title">${esc(b.name)}</h2>
+            <p class="hint">${b.grant ? esc(b.grant) : `${esc(b.type)}${b.pt ? ` · ${esc(b.pt)}` : ''}`}</p>
+            ${cueList(b.cues)}
+            ${kwBox(`${b.type} ${b.text}`)}
+            <h3>Who has one</h3>
+            <ul class="held-list">${rows}</ul>
+          </div>
+        </div>
+        <div class="modal-foot"><button class="cta" data-action="closeModal">Done</button></div>
+      </div>
+    </div>`;
+  }
+
+  function renderEffectModal() {
+    const s = state.statuses.find((x) => x.key === ui.effectKey);
+    if (!s) { ui.modal = null; return ''; }
+    const d = statusDef(s);
+    return `<div class="backdrop" data-action="closeModal">
+      <div class="modal event-modal" role="dialog" aria-modal="true" aria-labelledby="eff-title" data-stop>
+        <div class="kicker">In effect · <span ${s.until ? `data-until-status="${esc(s.key)}"` : ''}>${statusLeftLabel(s)}</span></div>
+        <h2 id="eff-title">${d.icon} ${esc(d.name)}</h2>
+        ${d.img ? `<div class="card-wrap"><img class="ref-img" src="${esc(d.img)}" alt=""></div>` : ''}
+        <p class="ev-text">${symbols(d.text)}</p>
+        ${bossBar(s)}${wireBtn(s)}
+        ${kwBox(d.text)}
+        <div class="modal-foot"><button class="ghost small" data-action="removeStatus" data-key="${esc(s.key)}">End this effect now</button><button class="cta" data-action="closeModal">Close</button></div>
+      </div>
+    </div>`;
+  }
+
+  // Table view: the wild cards in front of one player (or the whole team)
+  function heldStrip(list, p) {
+    if (!list.length) return '';
+    const myTurn = p && !isAuto() && current() === p;
+    return `<div class="tv-held">${list.map((b) => {
+      const h = p ? b.have[p.id] : null;
+      const due = myTurn && b.cues.some((c) => (c.k === 'turn' && !c.opp) || c.loyal);
+      const icons = ['turn', 'trigger', 'use'].filter((k) => b.cues.some((c) => c.k === k)).map((k) => CUE_LABEL[k][0]).join('');
+      return `<button class="tv-card ${h && h.tapped ? 'tapped' : ''} ${due ? 'due' : ''}" data-action="held" data-hold="board:${b.uid}" data-uid="${b.uid}" title="${esc(b.name)}: ${esc(b.text)}">
+        ${b.art ? `<i style="background-image:url('${esc(b.art)}')"></i>` : ''}<span>${esc(b.name)}</span>${h && h.n ? `<b>${h.n}</b>` : ''}<em>${h && h.tapped ? '💤' : icons}</em></button>`;
+    }).join('')}</div>`;
+  }
+
   function lifeButtons(target) {
     return `<div class="life-btns">
       ${[-10, -5, -1].map((d) => `<button data-action="life" data-target="${target}" data-d="${d}">${d}</button>`).join('')}
@@ -1211,7 +2174,7 @@
       ${out ? `<div class="dead-note">☠️ Out: ${esc(out)}. Adjust to bring them back.</div>` : ''}
       <div class="p-actions">
         ${!isCoop() ? crownButtons(p) : ''}
-        <button class="ghost small" data-action="chaosHand" data-id="${p.id}">🃏 Chaos Cards <b>${p.chaos.length}</b></button>
+        ${isPlain() ? '' : `<button class="ghost small" data-action="chaosHand" data-id="${p.id}">🃏 Chaos Cards <b>${p.chaos.length}</b></button>`}
         ${!auto && !active ? `<button class="ghost small" data-action="setActive" data-i="${i}">Set turn</button>` : ''}
       </div>
     </article>`;
@@ -1247,17 +2210,19 @@
       <div class="title small">Chaos<span>Magic</span></div>
       <div class="meta">
         <span class="badge hue-${m.hue}"><i class="ms ${m.ms}" aria-hidden="true"></i> ${esc(m.name)}</span>
-        <span class="badge lvl-${L.level}"><i class="ms ms-${L.level} ms-cost" aria-hidden="true"></i> ${L.name}</span>
+        ${isPlain() ? '' : `<span class="badge lvl-${L.level}"><i class="ms ms-${L.level} ms-cost" aria-hidden="true"></i> ${L.name}</span>`}
         ${!isAuto() ? `<span class="badge dim">Round ${state.round} · Turn ${state.turn}</span>` : ''}
         ${!isAuto() && state.wild ? `<button id="wild-pill" class="badge wild-pill" data-action="wildPause" title="Next wild card. Click to pause or resume.">🃏 Wild card <span id="wild-left">${wildLabel()}</span></button>` : ''}
       </div>
       <div class="top-actions">
         <button class="primary small" data-action="view" data-v="table" title="Full-screen life counter for the whole table">❤️ Table view</button>
         <button class="ghost small" data-action="dice">🎲 Dice</button>
+        <button class="ghost small" data-action="lookup" title="Look up any card">🔎 Cards</button>
         ${isAuto() ? `<button class="ghost small" data-action="togglePause">${isPaused() ? '▶ Resume' : '⏸ Pause'}</button>` : ''}
         ${phonesButton()}
-        <button class="ghost small" data-action="events" title="Browse, switch off, fire or make your own events">📚 Events</button>
+        ${isPlain() ? '' : '<button class="ghost small" data-action="events" title="Browse, switch off, fire or make your own events">📚 Events</button>'}
         <button class="ghost small" data-action="rules">Rules</button>
+        <button class="ghost small" data-action="settings" title="Settings and themes" aria-label="Settings">⚙️</button>
         <button class="ghost small" data-action="newGame">New game</button>
       </div>
     </header>`;
@@ -1265,7 +2230,7 @@
 
   function tankBanner() {
     const tank = state.players.find((p) => p.role === 'tank');
-    return tank ? `<div class="banner tank-banner">🛡️ <b>${esc(tank.name)}</b> is the Tank: their creatures get +5/+5, trample and first strike. Everyone else is one team against them.</div>` : '';
+    return weatherBanner() + (tank ? `<div class="banner tank-banner">🛡️ <b>${esc(tank.name)}</b> is the Tank: their creatures get +5/+5, trample and first strike. Everyone else is one team against them.</div>` : '');
   }
 
   function eventLabel() {
@@ -1287,14 +2252,6 @@
         ? `<div class="timer green"><span class="t-label">${esc(tm.label)}</span><span class="t-val" data-timer="mode${i}">${mmss(tm.at - clock())}</span></div>` : '')),
     ].join('');
     const recent = state.log.filter((l) => l.kind === 'event' || l.kind === 'info' || l.kind === 'status').slice(0, 6);
-    const board = state.board || [];
-    const boardCards = board.length ? `
-      <h3 class="board-sub">Wild cards on the battlefield <small>(every player got one; clear it when they're gone)</small></h3>
-      <div class="board-cards">${board.map((b) => `
-        <figure class="board-card">
-          ${b.img ? `<img src="${esc(b.img)}" alt="${esc(b.name)}">` : `<div class="board-card-text"><b>${esc(b.name)}</b><span>${esc(b.type)}</span><p>${symbols(b.text)}</p></div>`}
-          <button class="board-x" data-action="clearBoard" data-uid="${b.uid}" title="Clear: these are gone" aria-label="Clear ${esc(b.name)}">✕</button>
-        </figure>`).join('')}</div>` : '';
     return `${topbar()}
       ${isPaused() ? '<div class="paused-banner">⏸ Paused. All timers are frozen. <button class="primary small" data-action="togglePause">Resume</button></div>' : ''}
       ${tankBanner()}
@@ -1302,7 +2259,7 @@
         <main class="board-state panel">
           <h2 class="sect">Board state <small>what's in effect right now · 🗳️ when in doubt, the table votes</small></h2>
           <section class="effects">${renderEffects()}</section>
-          ${boardCards}
+          ${renderBoardCards()}
         </main>
         <aside class="auto-side">
           <section class="timers">${timers}</section>
@@ -1318,6 +2275,7 @@
           <button data-action="forceEvent">⚡ Chaos event now</button>
           <button data-action="wildNow">🃏 Wild card now</button>
           ${phonesOn() ? '<button data-action="tapItNow">📱 Tap It! now</button>' : ''}
+          <button data-action="rollNow">🎲 Roll event now</button>
           <button data-action="roll" data-sides="6">🎲 Roll d6</button>
           <button data-action="roll" data-sides="20">🎲 Roll d20</button>
           <button data-action="coin">🪙 Flip a coin</button>
@@ -1328,9 +2286,10 @@
 
   function renderManual() {
     const cur = current();
+    const plain = isPlain();
     return `${topbar()}
       ${tankBanner()}
-      <section class="panel board-state manual-board"><h2 class="sect">Board state <small>what's in effect right now · 🗳️ when in doubt, the table votes</small></h2><div class="effects compact">${renderEffects(true)}</div></section>
+      ${plain ? '' : `<section class="panel board-state manual-board"><h2 class="sect">Board state <small>what's in effect right now · 🗳️ when in doubt, the table votes</small></h2><div class="effects compact">${renderEffects(true)}</div>${renderBoardCards()}</section>`}
       ${isCoop() ? renderCoopPanel() : ''}
       <main class="game">
         <section class="players">${state.players.map(renderPlayer).join('')}</section>
@@ -1339,11 +2298,12 @@
             <div class="turn-note">Now playing: <b>${esc(cur.name)}</b></div>
             <button class="cta full" data-action="nextTurn">Next turn ▸</button>
             <div class="btn-grid">
-              <button data-action="forceEvent">⚡ Chaos event</button>
+              ${plain ? '' : `<button data-action="forceEvent">⚡ Chaos event</button>
               <button data-action="nameGame">🗣️ Name-a-card</button>
               ${isCoop() ? '<button data-action="hordeNow">👺 Horde turn</button>' : '<button data-action="alphaVote">🐺 Alpha vote</button>'}
               <button data-action="wildNow">🃏 Wild card</button>
-              ${phonesOn() ? '<button data-action="tapItNow">📱 Tap It!</button>' : ''}
+              ${phonesOn() ? '<button data-action="tapItNow">📱 Tap It!</button>' : ''}`}
+              ${plain ? '' : '<button data-action="rollNow">🎲 Roll event</button>'}
               <button data-action="roll" data-sides="6">🎲 d6</button>
               <button data-action="roll" data-sides="20">🎲 d20</button>
               <button data-action="coin">🪙 Coin flip</button>
@@ -1351,7 +2311,7 @@
             </div>
           </div>
           <div class="panel log">
-            <h2 class="sect">Chaos log</h2>
+            <h2 class="sect">${plain ? 'Game log' : 'Chaos log'}</h2>
             <ol>${state.log.map((l) => `<li class="log-${l.kind}"><span class="log-r">R${l.round}</span> ${l.text}</li>`).join('')}</ol>
           </div>
         </aside>
@@ -1423,7 +2383,7 @@
           ${active ? '<span class="tv-tag turn">Their turn</span>' : ''}
           ${open ? `<span class="tv-mini">❤️ ${fmt(p.life)}</span>` : ''}
         </header>
-        ${open ? drawer : tvLife(p.id, p.life, p.name)}
+        ${open ? drawer : tvLife(p.id, p.life, p.name) + heldStrip(heldBy(p), p)}
         ${out && !open ? `<div class="tv-out">☠️ Out: ${esc(out)}</div>` : ''}
         <footer class="tv-foot">
           <span class="tv-chip ${(c.poison || 0) >= 7 ? 'warn' : ''}" title="Poison">☠️ ${c.poison || 0}</span>
@@ -1441,6 +2401,7 @@
       <div class="tv-inner">
         <header class="tv-head"><span class="tv-name">Team life</span><span class="tv-tag">👺 Horde: ${h.deck} cards left</span></header>
         ${tvLife('team', t.life, 'Team')}
+        ${heldStrip(liveBoard(), null)}
         ${t.life <= 0 ? '<div class="tv-out">The Horde wins. Rematch?</div>' : ''}
       </div>
     </section>`;
@@ -1461,18 +2422,25 @@
     } else {
       rows = `<div class="tv-grid n${ps.length}">${ps.map((p, i) => tableSeat(p, i, false)).join('')}</div>`;
     }
-    const effects = state.statuses.length;
-    const bar = `<nav class="tv-bar">
-      <button class="tv-btn" data-action="view" data-v="chaos" title="Back to the board state">🌀 Board state${effects ? ` <b>${effects}</b>` : ''}</button>
+    const loose = looseStatuses();
+    const effects = loose.length;
+    const ribbon = effects ? `<div class="tv-effects">${loose.map((s) => {
+      const d = statusDef(s);
+      return `<button class="tv-effect" data-hold="status:${esc(s.key)}" data-action="effectInfo" data-key="${esc(s.key)}" title="${esc(d.text)}">${d.icon} ${esc(d.name)}${s.boss ? ` · ${s.boss.hp} HP` : ''} <small ${s.until ? `data-until-status="${esc(s.key)}"` : ''}>${statusLeftLabel(s)}</small></button>`;
+    }).join('')}</div>` : '';
+    const bar = `${ribbon}<nav class="tv-bar">
+      <button class="tv-btn" data-action="view" data-v="chaos" title="${isPlain() ? 'Player cards and the game log' : 'Back to the board state'}">${isPlain() ? '📋 Player cards' : `🌀 Board state${effects ? ` <b>${effects}</b>` : ''}`}</button>
       ${isAuto() ? `<span class="tv-timer">Next chaos <b data-timer="event">${eventLabel()}</b></span>` : `<button class="tv-btn primary" data-action="nextTurn">Next turn ▸</button>`}
       ${state.wild ? `<span class="tv-timer gold">🃏 <b data-timer="wild">${wildLabel()}</b></span>` : ''}
       <button class="tv-btn" data-action="dice">🎲 Dice</button>
+      <button class="tv-btn" data-action="lookup">🔎 Cards</button>
       ${!isCoop() ? `<button class="tv-btn" data-action="tvFlip" title="Turn the top row to face across the table, or show everyone upright">${flip ? '⇅ Upright' : '⇅ Face the table'}</button>` : ''}
       ${isAuto() ? `<button class="tv-btn" data-action="togglePause">${isPaused() ? '▶ Resume' : '⏸ Pause'}</button>` : ''}
+      <button class="tv-btn" data-action="settings" title="Settings and themes" aria-label="Settings">⚙️</button>
     </nav>`;
     const many = ps.length > 4 ? 'many' : '';
     return `<div class="tv ${many} ${isPaused() ? 'paused' : ''}">
-      ${rows.includes('__BAR__') ? rows.replace('__BAR__', bar) : rows + bar}
+      ${rows.includes('__BAR__') ? rows.replace('__BAR__', () => bar) : rows + bar}
     </div>`;
   }
 
@@ -1561,18 +2529,19 @@
     const auto = isAuto();
     const arcade = inst.action === 'tap_it';
     const choice = inst.kind === 'choice';
-    const busy = (arcade && !inst.done) || choice; // a phone game or a royal decision shouldn't close on a stray tap
-    const interactive = INTERACTIVE.includes(inst.action) || arcade || choice;
+    const show = isShow(inst);
+    const busy = ((arcade || show) && !inst.done) || choice; // a phone game or a royal decision shouldn't close on a stray tap
+    const interactive = INTERACTIVE.includes(inst.action) || arcade || show || choice;
     const canClose = !interactive || inst.done;
     const more = state.queue.length - 1;
     const kicker = auto ? '👀 Look here'
       : inst.phase === 'start' ? 'Game start' : inst.kind === 'info' ? 'Update' : 'Chaos event';
     const foot = choice ? `<div class="modal-foot"><span class="hint">${auto ? 'No choice within 45 seconds? Fate picks one.' : ''}</span><button class="ghost small" data-action="godPick" data-id="">🎲 Let fate decide</button></div>`
-      : arcade ? arcadeFoot(inst) : auto ? alertFoot(inst) : `<div class="modal-foot">${canClose
+      : show ? showFoot(inst) : arcade ? arcadeFoot(inst) : auto ? alertFoot(inst) : `<div class="modal-foot">${canClose
       ? `<button class="cta" data-action="resolve">${more ? 'Next ▸' : 'Got it'}</button>`
       : '<button class="ghost small" data-action="resolve">Skip this</button>'}</div>`;
     return `<div class="backdrop ${auto ? 'alerting' : ''}" ${auto && !busy ? 'data-action="resolve"' : ''}>
-      <div class="modal event-modal ${arcade ? 'arcade-modal' : ''}" role="alertdialog" aria-modal="true" aria-labelledby="ev-title" ${busy ? 'data-stop' : ''}>
+      <div class="modal event-modal ${arcade ? 'arcade-modal' : ''} ${show ? 'wide show-modal' : ''} ${inst.kaiju ? 'kaiju-modal' : ''}" role="alertdialog" aria-modal="true" aria-labelledby="ev-title" ${busy ? 'data-stop' : ''}>
         <div class="kicker">${kicker}${more ? ` · ${more} more coming` : ''}</div>
         <div class="ev-banner c-${(inst.color || 'M').toLowerCase()} ${inst.art && arts[inst.art] && arts[inst.art].img ? 'has-art' : ''}" ${inst.art ? `data-art="${esc(inst.art)}" ${artStyle(inst.art)}` : ''}>
           <span class="ev-icon" aria-hidden="true">${inst.icon}</span>
@@ -1593,7 +2562,7 @@
           const c = choiceLabel(id);
           return `<button class="god-choice" data-action="godPick" data-id="${esc(id)}"><span class="gc-icon">${c.icon}</span><b>${esc(c.name)}</b><span>${symbols(c.text)}</span></button>`;
         }).join('')}</div>` : ''}
-        ${arcade ? renderArcade(inst) : renderWidget(inst)}
+        ${inst.roll ? renderRoll(inst) : inst.kaiju ? renderKaiju(inst) : arcade ? renderArcade(inst) : renderWidget(inst)}
         ${foot}
       </div>
     </div>`;
@@ -1617,7 +2586,9 @@
         <div class="wild-layout">
           <div class="wild-visual">${visual}</div>
           <div class="wild-info">
-            <h2 id="ev-title">${esc(c.name)}</h2>
+            <h2 id="ev-title" class="${inst.fx ? `fx-${inst.fx.tone}` : ''}">${inst.fx ? `${inst.fx.icon} ${esc(inst.fx.title)}` : esc(c.name)}</h2>
+            ${inst.fx && inst.fx.twist ? `<p class="fx-twist">${inst.fx.twist.icon} Twist: ${esc(inst.fx.twist.name)} <small>${esc(inst.fx.twist.tag)}</small></p>` : ''}
+            ${inst.fx ? `<p class="fx-card">${esc(c.name)}${c.pt ? ` · ${esc(c.pt)}` : ''}</p>` : ''}
             <p class="ev-text">${symbols(inst.text)}</p>
             ${durationChip(inst.duration)}
             ${oracle}
@@ -1669,7 +2640,10 @@
           <li>Put this screen where everyone can see it, pick a mode and a chaos level, and press <b>Unleash the chaos</b>.</li>
           <li><b>Autopilot</b> (recommended): just play Magic. Events, effects and wild cards fire on timers. Each one chimes, takes over the screen with a big <b>LOOK HERE</b>, gets read out loud, then clears itself. Effects count down in real minutes. Need a break? Press Pause.</li>
           <li><b>Manual</b>: press <b>Next turn</b> each turn. Events roll per turn, and the app tracks life and runs the mini-games.</li>
-          <li><b>Wild cards</b> are real random cards pulled from Scryfall. When one hits, it applies to every player: spells become free copies everyone casts, permanents become token copies for everyone, or the card becomes a timed emblem everyone shares. Judge's notes explain the odd cases.</li>
+          <li><b>Wild cards</b> are real random cards pulled from Scryfall. When one hits, it applies to every player: spells become free copies everyone casts, creatures show up, do one of ${CMCreatures.LIST.length} things and leave (attack everyone, fight your creatures, hand out treasure, turn into a raid boss…), sometimes with a twist (giant, golden, cursed, two at once…), other permanents become token copies (a roll decides if everyone gets one or just some players), or the card becomes a timed emblem everyone shares. Judge's notes explain the odd cases.</li>
+          <li><b>You don't have to remember them.</b> Wild permanents stay on the Board State, on each player's seat in the table view and on their phone, sorted into what happens every turn, what to watch for and what you can use. Tap a card to mark it tapped, count counters or say it's gone. <b>Press and hold</b> any card or effect to see it full screen.</li>
+          <li><b>Roll events</b> make everyone roll a d20 on screen. Any d20 can break into a d100, and then something insane happens. A <b>Roll!</b> Chaos Card starts one whenever you cast it.</li>
+          <li><b>Weather, time bombs, raid bosses and kaiju battles</b> change how the whole board looks while they last. Turn off moving effects in Settings if you only want the colors.</li>
           <li><b>Chaos Cards</b> are generated cards with real rules text. They sit outside your hand. Cast them by paying their cost.</li>
         </ol>
         <h3>Modes</h3><ul>${modes}</ul>
@@ -1780,6 +2754,9 @@
     else if (ui.modal === 'rules') html = renderRulesModal();
     else if (ui.modal === 'phones') html = renderPhonesModal();
     else if (ui.modal === 'events') html = renderEventsModal();
+    else if (ui.modal === 'settings') html = renderSettingsModal();
+    else if (ui.modal === 'held') html = renderHeldModal();
+    else if (ui.modal === 'effect') html = renderEffectModal();
     // Re-rendering the same alert (a phone joined, a score came in) shouldn't replay its entrance
     const key = !html ? null : state.phase === 'game' && state.queue.length ? `q${state.queue[0].uid}` : ui.modal;
     root.innerHTML = html;
@@ -1793,6 +2770,7 @@
     const head = state.phase === 'game' ? state.queue[0] : null;
     if (!head) { ui.alertUid = null; return; }
     if (head.uid !== ui.alertUid) {
+      closeZoom(); // a new alert must never be hidden behind a card
       ui.alertUid = head.uid;
       ui.alertStart = Date.now();
       announce(head);
@@ -1801,6 +2779,7 @@
 
   function render() {
     checkHeadsUp();
+    pruneBoard();
     $('#app').innerHTML = state.phase === 'setup' ? renderSetup() : renderGame();
     document.body.classList.toggle('is-paused', isPaused());
     document.body.classList.toggle('table-mode', isTable());
@@ -1808,6 +2787,8 @@
     syncTimer();
     announceHead();
     requestVisibleArt();
+    syncPhones();
+    syncStage();
     save();
   }
 
@@ -1936,7 +2917,7 @@
   }
   // Chaos breakout: during a game, a d20 can break free and become a d100 that multiplies whatever it was rolled for
   const BREAKOUT_CHANCE = [0.04, 0.06, 0.08, 0.12, 0.16]; // by chaos level
-  const breakoutChance = () => (state.phase === 'game' ? BREAKOUT_CHANCE[state.setup.level - 1] || 0.08 : 0);
+  const breakoutChance = () => (state.phase === 'game' && !isPlain() ? BREAKOUT_CHANCE[state.setup.level - 1] || 0.08 : 0);
   const breakoutMult = (v) => (v === 100 ? 10 : v > 75 ? 5 : v > 50 ? 4 : v > 25 ? 3 : 2);
   const shownDie = (it) => (it.broke ? Object.assign({}, it, { sides: 100, value: it.broke }) : it);
   function polyHtml(sides, value, rest) {
@@ -2293,6 +3274,27 @@
   }
 
   function send(conn, msg) { try { if (conn.open) conn.send(msg); } catch (e) { /* dropped */ } }
+  // Each phone mirrors what's in front of its player, plus the effects on everyone. Only sent when it changed.
+  function syncPhones() {
+    net.conns.forEach((link, conn) => {
+      if (!conn.open) return;
+      const r = rosterById(link.rid);
+      const p = r && playerById(r.playerId);
+      const playing = state.phase === 'game';
+      const msg = {
+        t: 'hand',
+        auto: isAuto(),
+        turn: !!(playing && p && !isAuto() && current() === p),
+        cards: playing && p ? heldBy(p).map((b) => ({ uid: b.uid, name: b.name, type: b.type, pt: b.pt, img: b.img, text: b.text, cues: b.cues,
+          grant: b.grant || '', temp: !!b.statusKey, tapped: b.have[p.id].tapped, n: b.have[p.id].n })) : [],
+        effects: playing ? looseStatuses().map((s) => { const d = statusDef(s); return { icon: d.icon, name: d.name, text: `${s.boss ? `${s.boss.hp} of ${s.boss.max} HP left. ` : ''}${d.text}`, img: d.img || '' }; }) : [],
+      };
+      const json = JSON.stringify(msg);
+      if (link.hand === json) return;
+      link.hand = json;
+      send(conn, msg);
+    });
+  }
   function broadcast(msg) { net.conns.forEach((l, conn) => send(conn, msg)); }
   function dropConn(conn) {
     if (net.conns.delete(conn)) refreshPhonesUi();
@@ -2339,10 +3341,20 @@
 
   function onPhoneMsg(conn, msg) {
     if (!msg || typeof msg !== 'object') return;
-    if (msg.t === 'hello') { phoneHello(conn, msg); return; }
+    if (msg.t === 'hello') { phoneHello(conn, msg); syncPhones(); return; }
     const link = net.conns.get(conn);
     if (!link) return;
     if (msg.t === 'vote') { castVote(conn, link, msg); return; }
+    if (msg.t === 'perm' || msg.t === 'myturn') { // a player can only touch their own copies
+      const r = rosterById(link.rid);
+      if (state.phase !== 'game' || !r || !playerById(r.playerId)) return;
+      if (msg.t === 'myturn') untapAll(r.playerId);
+      else if (!['tap', 'n', 'gone'].includes(msg.act) || !setPerm(Number(msg.uid), r.playerId, msg.act, msg.d)) return;
+      refreshPhonesUi();
+      syncPhones();
+      save();
+      return;
+    }
     const head = state.queue[0];
     if (!head || head.action !== 'tap_it' || head.done || head.arcade.phase !== 'play') return;
     const sc = head.arcade.scores[link.rid];
@@ -2597,7 +3609,8 @@
   }
 
   function refreshPhonesUi() {
-    const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches('#modal-root input');
+    const typing = document.activeElement && document.activeElement.matches && document.activeElement.matches('#modal-root input')
+      || (ui.modal === 'events' && ui.evEdit); // don't wipe a half-written event
     if (state.phase !== 'game' || typing) { paintArcade(); return; }
     render();
   }
@@ -2621,7 +3634,7 @@
       <div class="modal wide phones-modal" role="dialog" aria-modal="true" data-stop>
         <div class="kicker">Phones</div>
         <h2>Join on your phone</h2>
-        <p class="hint">Scan the code and type your name. If your phone drops out, rejoin with the same name (or close to it) and you're back. Phones show every alert and run the Tap It! mini-game.</p>
+        <p class="hint">Scan the code and type your name. If your phone drops out, rejoin with the same name (or close to it) and you're back. Phones show every alert, the wild cards in front of you and what they do, and run the Tap It! mini-game.</p>
         <div class="arcade"><div class="arcade-join">${qrBlock()}</div>
           <div class="arcade-side"><h3>At the table</h3>${list}
             ${a.best ? `<p class="hint">🏆 Best chain tonight: <b>${esc(a.best.name)}</b>, ${a.best.score}</p>` : ''}</div></div>
@@ -2641,6 +3654,9 @@
     state.statuses.slice().forEach((s) => {
       if (s.until && t >= s.until) {
         const d = statusDef(s);
+        changed = true;
+        if (s.bomb) { explodeBomb(s); return; }
+        endHit(s);
         removeStatus(s.key);
         const back = s.key === 'ten_billion' ? 'Everyone goes back to the life total they wrote down.' : (d.onEnd || 'Back to normal… for now.');
         pushInfo('⌛', `${d.name} has ended`, back);
@@ -2666,9 +3682,21 @@
         changed = true;
       }
     });
+    if (!a.nudgeAt) a.nudgeAt = t + NUDGE_SECS * 1000;
+    // Wait for a quiet moment: no alert, window or dice on screen
+    if (t >= a.nudgeAt && !state.queue.length && !ui.modal && !dice.open && !lookupOpen()) {
+      a.nudgeAt = t + NUDGE_SECS * 1000;
+      if (state.setup.nudge !== false) nudge();
+    }
     const head = state.queue[0];
     if (head && head.kind === 'choice' && ui.alertUid === head.uid && t - ui.alertStart >= 45000) { godPick(''); return; }
-    const expired = head && (head.action === 'tap_it'
+    if (isShow(head) && !head.done && ui.alertUid === head.uid) {
+      const el = document.getElementById('show-count');
+      if (el) el.textContent = showLeft(head);
+      const g = head.roll || head.kaiju;
+      if ((g.phase === 'ready' || g.phase === 'bet') && showLeft(head) === '0:00') { startShow(head); return; }
+    }
+    const expired = head && (head.action === 'tap_it' || isShow(head)
       ? head.done && t - head.doneAt >= RESULT_SECS * 1000
       : t - ui.alertStart >= alertSecs(head) * 1000);
     if (head && ui.alertUid === head.uid && expired) {
@@ -2680,6 +3708,7 @@
 
   function tick() {
     if (state.phase !== 'game') return;
+    syncStage();
     document.querySelectorAll('[data-timer]').forEach((el) => {
       const k = el.dataset.timer;
       if (k === 'event') el.textContent = eventLabel();
@@ -2728,6 +3757,8 @@
         const d = Date.now() - a.pausedAt;
         a.nextEventAt += d;
         if (a.nextHordeAt) a.nextHordeAt += d;
+        if (a.nudgeAt) a.nudgeAt += d;
+        state.queue.forEach((q) => { if (q.kaiju && q.kaiju.readyAt) q.kaiju.readyAt += d; });
         (a.timers || []).forEach((tm) => { tm.at += d; });
         state.statuses.forEach((s) => { if (s.until) s.until += d; });
         if (state.wild && state.wild.pausedLeft == null) state.wild.at += d;
@@ -2741,7 +3772,27 @@
       }
       render();
     },
-    clearBoard: (d) => { state.board = (state.board || []).filter((b) => b.uid !== Number(d.uid)); render(); },
+    clearBoard: (d) => {
+      const b = (state.board || []).find((x) => x.uid === Number(d.uid));
+      if (b) b.have = {}; // render() clears cards nobody has, along with their timer
+      render();
+    },
+    held: (d) => { ui.modal = 'held'; ui.heldUid = Number(d.uid); render(); },
+    perm: (d) => { setPerm(Number(d.uid), Number(d.id), d.act, d.d); render(); },
+    showGo: () => { const h = state.queue[0]; if (isShow(h)) startShow(h); },
+    bet: (d) => {
+      const h = state.queue[0];
+      if (!h || !h.kaiju || h.kaiju.phase !== 'bet') return;
+      const bets = h.kaiju.bets;
+      const b = bets[d.id] || { on: pick(['a', 'b']), n: 5 };
+      if (d.on && bets[d.id] && b.on === d.on) delete bets[d.id]; // tap your side again to back out
+      else bets[d.id] = { on: d.on || b.on, n: Number(d.n) || b.n };
+      render();
+    },
+    cutWire: (d) => { cutWire(d.key); render(); },
+    rollNow: () => { const e = eventPool('turn').filter((x) => x.action === 'roll'); if (e.length) drawEvent(pick(e), 'turn'); else toast('Roll events are switched off or don\'t fit this mode.'); render(); },
+    bossHit: (d) => { bossHit(d.key, Number(d.d)); render(); },
+    effectInfo: (d) => { ui.modal = 'effect'; ui.effectKey = d.key; render(); },
     testSound: () => {
       unlockAudio();
       announce({ kind: 'sound', name: 'Sound check', text: 'This is what chaos sounds like.' });
@@ -2780,6 +3831,32 @@
     },
     nameGame: () => { drawEvent(EVENTS.find((e) => e.id === 'name_showdown'), 'turn'); render(); },
     alphaVote: () => { drawEvent(EVENTS.find((e) => e.id === 'alpha_vote'), 'turn'); render(); },
+    // settings and themes
+    settings: () => { ui.modal = 'settings'; render(); },
+    setTheme: (d) => {
+      if (prefs.theme === d.v) return;
+      prefs.theme = d.v;
+      savePrefs();
+      applyTheme();
+      loadBackdropArt();
+      render();
+    },
+    newArt: () => loadBackdropArt(true),
+    // card lookup
+    lookup: () => openLookup(),
+    lookupClose: () => closeLookup(),
+    lookupPick: (d) => { const i = document.getElementById('cl-q'); if (i) i.value = d.name; look.q = d.name; findCard(d.name); },
+    lookupFlip: () => { look.face = look.face ? 0 : 1; paintLookup(); },
+    lookupBig: () => { look.big = !look.big; paintLookup(); },
+    lookupRulings: async () => {
+      const c = look.card;
+      if (!c || !c.rulings_uri) return;
+      try {
+        const res = await fetch(c.rulings_uri, { headers: { Accept: 'application/json' } });
+        const data = await res.json();
+        if (look.card === c) { look.rulings = (data.data || []).filter((r) => r.source === 'wotc' || r.source === 'scryfall'); paintLookup(); }
+      } catch (e) { toast('Couldn\'t load the rulings.'); }
+    },
     // event browser
     events: () => { ui.modal = 'events'; ui.evEdit = null; render(); },
     evNew: () => { ui.evEdit = 'new'; render(); },
@@ -2924,6 +4001,8 @@
       const [c] = p.chaos.splice(i, 1);
       log(`✨ ${esc(p.name)} cast <b>${esc(c.name)}</b> (${c.cost.map((x) => `{${x}}`).join('')}): ${esc(c.text)}`, 'card');
       toast(`✨ ${esc(p.name)} cast <b>${esc(c.name)}</b>`);
+      const roll = c.roll && EVENTS.find((e) => e.id === c.roll);
+      if (roll) { ui.modal = null; drawEvent(roll, 'turn'); }
       render();
     },
     tossCard: (d) => {
@@ -2932,6 +4011,62 @@
       render();
     },
   };
+
+  /* ------------------------------------------------- press and hold any card to see it full screen
+     Lives in #zoom-root, so timers and phones re-rendering the page don't close it. */
+  const HOLD = '[data-hold], .wild-img, .ref-img, .draft img, .mcard';
+  const HOLD_MS = 450;
+  let holdTimer = null;
+  let holdAt = null;
+  let swallowClick = false; // the click that ends a hold shouldn't also press the button under it
+  function zoomHtml(el) {
+    const [kind, id] = (el.dataset.hold || '').split(/:(.*)/);
+    let img = '';
+    let info = '';
+    if (kind === 'board') {
+      const b = (state.board || []).find((x) => x.uid === Number(id));
+      if (!b) return '';
+      const s = b.statusKey && state.statuses.find((x) => x.key === b.statusKey);
+      img = b.img;
+      info = `<h2>${esc(b.name)}</h2>${b.grant ? `<p class="hint">${esc(b.grant)}</p>` : ''}${cueList(b.cues)}${s ? zoomTimer(s) : ''}`;
+    } else if (kind === 'status') {
+      const s = state.statuses.find((x) => x.key === id);
+      if (!s) return '';
+      const d = statusDef(s);
+      img = d.img || '';
+      info = `<h2>${d.icon} ${esc(d.name)}</h2><p class="ev-text">${symbols(d.text)}</p>${zoomTimer(s)}`;
+    } else if (el.tagName === 'IMG') img = el.src;
+    else info = `<div class="zoom-card">${el.querySelector('.mc-frame').outerHTML}</div>`;
+    return `<div class="zoom ${el.closest('.flipped') ? 'flipped' : ''}" role="dialog" aria-modal="true" aria-label="Card, full screen">
+      <div class="zoom-in ${img && info ? 'both' : ''}">${img ? `<img src="${esc(img)}" alt="">` : ''}${info ? `<div class="zoom-info">${info}</div>` : ''}</div>
+      <button class="cta zoom-x">✕ Close</button></div>`;
+  }
+  const zoomTimer = (s) => `<p class="duration">⌛ <span ${s.until ? `data-until-status="${esc(s.key)}"` : ''}>${statusLeftLabel(s)}</span>${s.left === null ? '' : ' left'}</p>`;
+  function closeZoom() { const r = document.getElementById('zoom-root'); if (r) r.innerHTML = ''; }
+  function stopHold() { clearTimeout(holdTimer); holdTimer = null; }
+  document.addEventListener('pointerdown', (e) => {
+    swallowClick = false;
+    stopHold();
+    const el = e.target.closest(HOLD);
+    if (!el || e.button > 0 || e.target.closest('.effect-x, .board-x')) return;
+    holdAt = { x: e.clientX, y: e.clientY };
+    holdTimer = setTimeout(() => {
+      const html = zoomHtml(el);
+      if (!html) return;
+      document.getElementById('zoom-root').innerHTML = html;
+      swallowClick = true;
+    }, HOLD_MS);
+  });
+  // Moving means scrolling, not holding
+  document.addEventListener('pointermove', (e) => { if (holdTimer && Math.hypot(e.clientX - holdAt.x, e.clientY - holdAt.y) > 12) stopHold(); });
+  document.addEventListener('pointerup', () => { stopHold(); setTimeout(() => { swallowClick = false; }, 60); });
+  document.addEventListener('pointercancel', stopHold);
+  document.addEventListener('contextmenu', (e) => { if (e.target.closest(HOLD) && (holdTimer || swallowClick)) e.preventDefault(); });
+  document.addEventListener('dragstart', (e) => { if (e.target.closest && e.target.closest(HOLD)) e.preventDefault(); });
+  document.addEventListener('click', (e) => {
+    if (swallowClick) { swallowClick = false; e.preventDefault(); e.stopPropagation(); return; }
+    if (e.target.closest('#zoom-root')) { e.stopPropagation(); closeZoom(); }
+  }, true);
 
   /* ----------------------------------------------------------------- wiring */
   document.addEventListener('click', (e) => {
@@ -2952,6 +4087,7 @@
     else if (t.dataset.setup) state.setup[t.dataset.setup] = t.value;
     else if (t.dataset.pick) ui.picks[t.dataset.pick] = t.value;
     else if (t.id === 'evb-search') { ui.evSearch = t.value; filterEventRows(); return; }
+    else if (t.id === 'cl-q') { look.q = t.value; suggest(t.value); return; }
     else return;
     save();
   });
@@ -2965,6 +4101,15 @@
     if (t.dataset.setup === 'phoneBase') render(); // redraw the QR code with the new address
     if (t.dataset.setup === 'baseLife') { state.setup.baseLife = Math.max(1, Math.round(Number(t.value))) || 40; render(); }
     if (t.dataset.vote) ui.votes[t.dataset.vote] = t.value ? Number(t.value) : null;
+    // Settings switches
+    if (t.dataset.pref) {
+      prefs[t.dataset.pref] = t.checked;
+      savePrefs();
+      if (t.dataset.pref === 'fx') fxStart();
+      if (t.dataset.pref === 'bgArt') loadBackdropArt();
+      render();
+      return;
+    }
     // Event browser: on/off switches, the filter and importing a saved events file
     if (t.dataset.evtoggle) {
       const id = t.dataset.evtoggle;
@@ -3007,10 +4152,17 @@
   }, true);
 
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && document.getElementById('zoom-root').innerHTML) { closeZoom(); return; }
+    if (lookupOpen()) {
+      if (e.key === 'Escape') { closeLookup(); return; }
+      if (e.key === 'Enter' && e.target.id === 'cl-q' && e.target.value.trim()) { e.preventDefault(); lookupEnter(e.target.value.trim()); }
+      return;
+    }
     if (e.key === 'Escape' && dice.open) { if (!dice.rolling) closeDice(); return; }
     if (e.key === 'Escape' && ui.modal) { ui.modal = null; render(); }
   });
 
+  applyTheme();
   render();
   keepAwake();
   loadBackdropArt();
@@ -3019,6 +4171,9 @@
   window.ChaosMagic = {
     fire: (id) => { const def = EVENTS.find((e) => e.id === id); if (def && state.phase === 'game') { drawEvent(def, 'turn'); render(); } return !!def; },
     state: () => state,
-    breakout: () => { dice.forceBreak = true; }, // the next d20 roll breaks free into a d100
+    // The next creature wild card does this one, if it can: ChaosMagic.wildFx('raid_boss') or with a twist: wildFx('attack', 'giant')
+    wildFx: (id, twist) => { ui.forceFx = id; ui.forceTwist = twist || 'none'; },
+    wildWho: (kind) => { ui.forceWho = kind; }, // who gets noncreature wild cards: all, lucky, underdog, snub, roll ('' = random)
+    breakout: (v) => { dice.forceBreak = v || true; }, // the next d20 roll breaks free into a d100
   };
 })();

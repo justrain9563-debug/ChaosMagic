@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Inter:wght@500;600;700;800;900&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="vendor/mana/css/mana.css">
   <link rel="stylesheet" href="css/phone.css">
 </head>
 <body data-screen="join">
@@ -43,8 +44,11 @@
       <div class="alert-text" id="alert-text">Keep this page open. When a mini-game starts, your phone buzzes.</div>
     </div>
     <p class="status" id="wait-status"></p>
+    <div class="hand" id="hand"></div>
     <button class="ghost" id="leave">Change name</button>
   </section>
+
+  <div class="zoom" id="zoom" hidden><div class="zoom-in"><img id="zoom-img" alt=""><div id="zoom-text"></div></div><button class="cta">✕ Close</button></div>
 
   <!-- Secret vote (Secret Ballot, Whisper Network) -->
   <section class="screen s-ballot">
